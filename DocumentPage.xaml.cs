@@ -69,6 +69,7 @@ public partial class DocumentPage : ContentPage
         BuildKeyboardPanel();
         UpdateStatus();
         DrawingSettings.Current.PropertyChanged += OnDrawingSettingsChanged;
+        MarkerSettings.Current.PropertyChanged += OnMarkerSettingsChanged;
         Loaded += (_, _) => AttachNativeKeyHandlers();
         Appearing += (_, _) => AttachNativeKeyHandlers();
         HandlerChanged += (_, _) => AttachNativeKeyHandlers();
@@ -547,6 +548,11 @@ public partial class DocumentPage : ContentPage
             nameof(DrawingSettings.ShowGrid) => settings.ShowGrid ? "show" : "hide",
             nameof(DrawingSettings.GridSnapping) => settings.GridSnapping ? "on" : "off",
             nameof(DrawingSettings.SnapAngle) => settings.SnapAngle ? "on" : "off",
+            nameof(DrawingSettings.SnapLength) => settings.SnapLength ? "on" : "off",
+            nameof(DrawingSettings.SnapPoints) => settings.SnapPoints ? "on" : "off",
+            nameof(DrawingSettings.SnapPaths) => settings.SnapPaths ? "on" : "off",
+            nameof(DrawingSettings.SnapAlignment) => settings.SnapAlignment ? "on" : "off",
+            nameof(DrawingSettings.ConnectLivePath) => settings.ConnectLivePath ? "on" : "off",
             nameof(DrawingSettings.SnapAngleInterval) => $"{settings.SnapAngleInterval:0}°",
             nameof(DrawingSettings.CornerLength) => $"{settings.CornerLength:0} pt",
             nameof(DrawingSettings.CornerRoundingType) => settings.CornerRoundingType,
@@ -565,6 +571,70 @@ public partial class DocumentPage : ContentPage
             }
             UpdateStatus();
         });
+    }
+
+    // Marker Settings writes MarkerSettings.Current from its own
+    // window; mirror every change into the status readout, and redraw
+    // the canvas for the values the cursor's tip outline shows (size,
+    // height, shape, azimuth, ink colour).
+    private void OnMarkerSettingsChanged(object? sender,
+        System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        var m = MarkerSettings.Current;
+        var value = e.PropertyName switch
+        {
+            nameof(MarkerSettings.BrushWidth) => $"{m.BrushWidth:0} pt",
+            nameof(MarkerSettings.PaletteIndex) => $"segment {m.PaletteIndex}",
+            nameof(MarkerSettings.StartingWidth) => $"{m.StartingWidth:0} pt",
+            nameof(MarkerSettings.Coefficient) => $"{m.Coefficient:0}",
+            nameof(MarkerSettings.HeightPercent) => $"{m.HeightPercent:0}%",
+            nameof(MarkerSettings.BrushTip) => m.BrushTipName,
+            nameof(MarkerSettings.AzimuthDegrees) => $"{m.AzimuthDegrees:0}°",
+            nameof(MarkerSettings.AltitudeDegrees) => $"{m.AltitudeDegrees:0}°",
+            nameof(MarkerSettings.InkColor) => InkColorDisplayName(m.InkColor),
+            nameof(MarkerSettings.AppliesToEntireStroke) =>
+                m.AppliesToEntireStroke ? "entire stroke" : "current point",
+            nameof(MarkerSettings.RepresentationMode) => m.RepresentationMode,
+            nameof(MarkerSettings.PushPaletteToSelected) => "palette → selected",
+            nameof(MarkerSettings.PullSelectedToPalette) => "selected → palette",
+            _ => "changed",
+        };
+        Dispatcher.Dispatch(() =>
+        {
+            _lastSetting = $"{e.PropertyName} {value}";
+            if (e.PropertyName is nameof(MarkerSettings.BrushWidth)
+                or nameof(MarkerSettings.HeightPercent)
+                or nameof(MarkerSettings.BrushTip)
+                or nameof(MarkerSettings.AzimuthDegrees)
+                or nameof(MarkerSettings.InkColor))
+            {
+                PaperCanvas.InvalidateSurface();
+            }
+            UpdateStatus();
+        });
+    }
+
+    private static string InkColorDisplayName(Color color)
+    {
+        foreach (var (name, known) in new (string, Color)[]
+                 {
+                     ("Black", Colors.Black), ("White", Colors.White),
+                     ("Blue", Color.FromArgb("#246BFD")),
+                     ("Red", Color.FromArgb("#D64541")),
+                     ("Green", Color.FromArgb("#2E9E5B")),
+                     ("Gold", Color.FromArgb("#C99700")),
+                     ("Gray", Color.FromArgb("#808080")),
+                     ("Dark gray", Color.FromArgb("#404040")),
+                     ("Light gray", Color.FromArgb("#D3D3D3")),
+                     ("Purple", Color.FromArgb("#7D4FC9")),
+                 })
+        {
+            if (Math.Abs(color.Red - known.Red) < 0.02 &&
+                Math.Abs(color.Green - known.Green) < 0.02 &&
+                Math.Abs(color.Blue - known.Blue) < 0.02)
+                return name;
+        }
+        return color.ToArgbHex();
     }
 
     private void UpdateStatus()
@@ -691,6 +761,49 @@ public partial class DocumentPage : ContentPage
             StrokeWidth = 1.5f / (float)_magnification,
         };
         canvas.DrawRect(0.5f, 0.5f, docWidth - 1, docHeight - 1, border);
+
+        // Marker tip outline at the cursor (Marker Settings): the
+        // tip's width, height (width x height %), shape and azimuth,
+        // stroked in the current ink colour. Azimuth rotates the tip
+        // clockwise from up, as on FM's circular slider.
+        var ms = MarkerSettings.Current;
+        var ink = ms.InkColor;
+        var inkColor = new SKColor(
+            (byte)(ink.Red * 255), (byte)(ink.Green * 255),
+            (byte)(ink.Blue * 255), (byte)(ink.Alpha * 255));
+        canvas.Save();
+        canvas.Translate(_cursor);
+        canvas.RotateDegrees((float)ms.AzimuthDegrees);
+        using (var tipFill = new SKPaint
+               {
+                   Color = inkColor.WithAlpha(36), IsAntialias = true,
+               })
+        using (var tipStroke = new SKPaint
+               {
+                   Color = inkColor.WithAlpha(210), IsStroke = true,
+                   IsAntialias = true,
+                   StrokeWidth = 1.4f / (float)_magnification,
+               })
+        {
+            var w = (float)ms.BrushWidth;
+            var h = Math.Max(1f, (float)ms.TipHeight);
+            switch (ms.BrushTip)
+            {
+                case BrushTipKind.Ellipse:
+                    canvas.DrawOval(0, 0, w / 2, h / 2, tipFill);
+                    canvas.DrawOval(0, 0, w / 2, h / 2, tipStroke);
+                    break;
+                case BrushTipKind.Rectangle:
+                    canvas.DrawRect(-w / 2, -h / 2, w, h, tipFill);
+                    canvas.DrawRect(-w / 2, -h / 2, w, h, tipStroke);
+                    break;
+                default: // Uniform / UniformPath: round tip of constant width
+                    canvas.DrawCircle(0, 0, w / 2, tipFill);
+                    canvas.DrawCircle(0, 0, w / 2, tipStroke);
+                    break;
+            }
+        }
+        canvas.Restore();
 
         // Key-click crosshair cursor, in document coordinates.
         using var hair = new SKPaint

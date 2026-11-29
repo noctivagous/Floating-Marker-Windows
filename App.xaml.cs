@@ -24,9 +24,9 @@ public partial class App : Application
         {
             Title = "Untitled — Floating Marker",
             Width = 1150,
-            Height = 748,
+            Height = 690,
         };
-        Place(doc, 8, 112, 1150, 748);
+        Place(doc, 8, 170, 1150, 690);
         doc.Created += (_, _) => OpenPanels();
         return doc;
     }
@@ -43,11 +43,15 @@ public partial class App : Application
         foreach (var p in PanelCatalog.All.Where(p =>
                      p.Name is "Marker Settings" or "Drawing Settings"))
         {
-            // Drawing Settings is a real settings panel (second pass);
-            // the other panels still use the placeholder page.
-            ContentPage page = p.Name == "Drawing Settings"
-                ? new DrawingSettingsPage()
-                : new PanelPage(p.Name, p.Purpose);
+            // Drawing Settings (second pass) and Marker Settings
+            // (third pass) are real settings panels; the other panels
+            // still use the placeholder page.
+            ContentPage page = p.Name switch
+            {
+                "Drawing Settings" => new DrawingSettingsPage(),
+                "Marker Settings" => new MarkerSettingsPage(),
+                _ => new PanelPage(p.Name, p.Purpose),
+            };
             var w = new Window(page)
             {
                 Title = p.Name,
@@ -89,8 +93,8 @@ public static class PanelCatalog
     // tray/keyboard panels attach around the document window.
     public static readonly PanelSpec[] All =
     {
-        new("Marker Settings", "Ink and line settings: brush tip, size, azimuth, altitude, ink and shading.", 8, 8, 1904, 92),
-        new("Drawing Settings", "Line-work and drawing settings for the active drawing entity.", 1592, 112, 320, 748),
+        new("Marker Settings", "Ink and line settings: brush tip, size, azimuth, altitude, ink and shading.", 8, 8, 1904, 162),
+        new("Drawing Settings", "Line-work and drawing settings for the active drawing entity.", 1592, 170, 320, 690),
         new("Layers Panel", "Pages and layers of the document: ordering, visibility, active layer.", 1170, 112, 300, 300),
         new("SVG XML Output", "The document's SVG XML, as written to the .fmkr file.", 1170, 424, 412, 300),
         new("Debug Window", "Debug output.", 1170, 736, 412, 124),

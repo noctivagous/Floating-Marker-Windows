@@ -9,10 +9,12 @@ namespace FloatingMarkerWindows;
 // vertically and builds a "Jump to Section..." popup from their labels.
 // Here the stack is a ScrollView of section cards in the same order,
 // the jump bar is a native Picker, and each FM control becomes the
-// native MAUI control with matching behaviour (segmented controls ->
-// radio groups, sliders -> Slider + value, text fields -> Entry,
-// popups -> Picker, colour wells -> swatch rows: MAUI has no colour
-// picker control). Every control writes DrawingSettings.Current.
+// Windows control with matching behaviour: FM's on/off segmented
+// pairs -> a toggle Switch on the label's line, FM's NCTSegmentedControl
+// mode choices -> a segmented strip on the label's line, sliders ->
+// Slider + value, text fields -> Entry, popups -> Picker, colour
+// wells -> swatch rows (MAUI has no colour picker control).
+// Every control writes DrawingSettings.Current.
 public partial class DrawingSettingsPage : ContentPage
 {
     private readonly DrawingSettings _s = DrawingSettings.Current;
@@ -33,6 +35,7 @@ public partial class DrawingSettingsPage : ContentPage
         InitializeComponent();
         BuildSections();
         JumpPicker.ItemsSource = _sections.Select(s => s.Title).ToList();
+        JumpPicker.SelectedIndex = 0;   // the dropdown shows the current section
         JumpPicker.SelectedIndexChanged += OnJumpSelected;
         _s.PropertyChanged += (_, e) =>
         {
@@ -109,40 +112,137 @@ public partial class DrawingSettingsPage : ContentPage
         };
     }
 
-    // FM's NCTSegmentedControl: a row of mutually exclusive choices.
-    private View RadioRow(string id, string? label, IReadOnlyList<string> options,
+    // A matrix of toggle switches (third pass, user direction): the
+    // snapping options as a grid of Switch + label cells instead of a
+    // vertical checkbox list. Same settings properties, same semantics.
+    private View ToggleMatrix(
+        IReadOnlyList<(string Id, string Label, Func<bool> Get, Action<bool> Set)> items,
+        int columns = 3)
+    {
+        var rows = (items.Count + columns - 1) / columns;
+        var grid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitionCollection(
+                Enumerable.Range(0, columns)
+                    .Select(_ => new ColumnDefinition(GridLength.Star)).ToArray()),
+            RowDefinitions = new RowDefinitionCollection(
+                Enumerable.Range(0, rows)
+                    .Select(_ => new RowDefinition(GridLength.Auto)).ToArray()),
+            RowSpacing = 6,
+            ColumnSpacing = 6,
+        };
+        for (var i = 0; i < items.Count; i++)
+        {
+            var (_, label, get, set) = items[i];
+            var toggle = new Switch
+            {
+                AutomationId = items[i].Id,
+                OnColor = Color.FromArgb("#0A84FF"),
+                ThumbColor = Colors.White,
+                VerticalOptions = LayoutOptions.Center,
+            };
+            toggle.IsToggled = get();
+            toggle.Toggled += (_, e) => { if (!_updating) set(e.Value); };
+            _refreshers.Add(() => toggle.IsToggled = get());
+            var cell = new HorizontalStackLayout
+            {
+                Spacing = 3,
+                Children =
+                {
+                    toggle,
+                    new Label
+                    {
+                        Text = label, TextColor = TextDim, FontSize = 11,
+                        VerticalOptions = LayoutOptions.Center,
+                    },
+                },
+            };
+            grid.Add(cell, i % columns, i / columns);
+            // A lone item in the last row spans the full width, so a
+            // long label ("connect live path") is not clipped.
+            if (i == items.Count - 1 && items.Count % columns == 1)
+                Grid.SetColumnSpan(cell, columns);
+        }
+        return grid;
+    }
+
+    private static readonly Color Accent = Color.FromArgb("#0A84FF");
+
+    // Binary on/off setting (third pass, user direction): a toggle
+    // switch on the same line as its label. In FM these were a custom
+    // toggle-switch control, plainly readable as on/off; the earlier
+    // radio-button pairs (show/hide, on/off) are switches now.
+    private View SwitchRow(string id, string label, Func<bool> get, Action<bool> set)
+    {
+        var toggle = new Switch
+        {
+            AutomationId = id,
+            OnColor = Accent,
+            ThumbColor = Colors.White,
+            VerticalOptions = LayoutOptions.Center,
+        };
+        toggle.IsToggled = get();
+        toggle.Toggled += (_, e) => { if (!_updating) set(e.Value); };
+        _refreshers.Add(() => toggle.IsToggled = get());
+        return new HorizontalStackLayout
+        {
+            Spacing = 6,
+            Children = { DimLabel(label), toggle },
+        };
+    }
+
+    // Multi-way exclusive choice (third pass, user direction): one
+    // segmented strip on the label's line — FM's NCTSegmentedControl
+    // form — instead of a row of separate radio buttons.
+    private View SegmentedRow(string id, string? label, IReadOnlyList<string> options,
         Func<int> getIndex, Action<int> setIndex)
     {
-        var stack = new VerticalStackLayout { Spacing = 2 };
-        if (label != null) stack.Add(DimLabel(label));
-        var row = new HorizontalStackLayout { Spacing = 2 };
-        var buttons = new List<RadioButton>();
+        var segments = new List<Border>();
+        void PaintSelection()
+        {
+            var idx = getIndex();
+            for (var i = 0; i < segments.Count; i++)
+                segments[i].BackgroundColor = i == idx ? Accent : FieldBackground;
+        }
+        var strip = new HorizontalStackLayout { Spacing = 0 };
         for (var i = 0; i < options.Count; i++)
         {
             var captured = i;
-            var rb = new RadioButton
+            var seg = new Border
             {
                 AutomationId = $"{id}{i}",
-                Content = options[i],
-                GroupName = id,
-                TextColor = TextMain,
-                FontSize = 12,
+                Padding = new Thickness(8, 4),
+                BackgroundColor = FieldBackground,
+                Stroke = SectionStroke,
+                StrokeThickness = 1,
+                Content = new Label
+                {
+                    Text = options[i],
+                    TextColor = TextMain,
+                    FontSize = 11,
+                    HorizontalTextAlignment = TextAlignment.Center,
+                    VerticalOptions = LayoutOptions.Center,
+                },
             };
-            rb.IsChecked = getIndex() == i;
-            rb.CheckedChanged += (_, e) =>
+            SemanticProperties.SetDescription(seg, options[i]);
+            seg.GestureRecognizers.Add(new TapGestureRecognizer
             {
-                if (!_updating && e.Value) setIndex(captured);
-            };
-            buttons.Add(rb);
-            row.Add(rb);
+                Command = new Command(() =>
+                {
+                    if (_updating) return;
+                    setIndex(captured);
+                    PaintSelection();
+                }),
+            });
+            segments.Add(seg);
+            strip.Add(seg);
         }
-        _refreshers.Add(() =>
-        {
-            var idx = getIndex();
-            for (var i = 0; i < buttons.Count; i++) buttons[i].IsChecked = idx == i;
-        });
-        stack.Add(row);
-        return stack;
+        _refreshers.Add(PaintSelection);
+        PaintSelection();
+        var row = new HorizontalStackLayout { Spacing = 6 };
+        if (label != null) row.Add(DimLabel(label));
+        row.Add(strip);
+        return row;
     }
 
     private View SliderRow(string id, string label, double min, double max,
@@ -343,24 +443,30 @@ public partial class DrawingSettingsPage : ContentPage
 
     private void BuildSections()
     {
-        // SNAPPING:
+        // SNAPPING: a matrix of toggles (third pass). Grid snapping
+        // joins the matrix: FM's resetAllSnappingToOff: turns it off
+        // together with the rest, so it is a snapping option; its
+        // single control lives here now (it was a checkbox in GRID:).
         var snapping = AddSection("Snapping", "SNAPPING:");
-        snapping.Add(CheckRow("SnapAngle", "angle: (⌃ A)", () => _s.SnapAngle, v => _s.SnapAngle = v));
+        snapping.Add(ToggleMatrix(new (string, string, Func<bool>, Action<bool>)[]
+        {
+            ("SnapAngle", "angle ⌃A", () => _s.SnapAngle, v => _s.SnapAngle = v),
+            ("SnapLength", "length ⌃L", () => _s.SnapLength, v => _s.SnapLength = v),
+            ("SnapPoints", "points ⌃P", () => _s.SnapPoints, v => _s.SnapPoints = v),
+            ("SnapPaths", "paths ⌃O", () => _s.SnapPaths, v => _s.SnapPaths = v),
+            ("SnapAlignment", "alignment ⌃K", () => _s.SnapAlignment, v => _s.SnapAlignment = v),
+            ("GridSnapping", "grid ⌃G", () => _s.GridSnapping, v => _s.GridSnapping = v),
+            ("ConnectLivePath", "connect live path", () => _s.ConnectLivePath, v => _s.ConnectLivePath = v),
+        }, columns: 2));
         snapping.Add(EntryRow("SnapAngleInterval", "angle interval", () => _s.SnapAngleInterval, v => _s.SnapAngleInterval = v, "°"));
-        snapping.Add(CheckRow("SnapLength", "length: (⌃ L)", () => _s.SnapLength, v => _s.SnapLength = v));
         snapping.Add(EntryRow("SnapLengthInterval", "length interval", () => _s.SnapLengthInterval, v => _s.SnapLengthInterval = v, "pt"));
-        snapping.Add(CheckRow("SnapPoints", "points (⌃ P)", () => _s.SnapPoints, v => _s.SnapPoints = v));
-        snapping.Add(CheckRow("SnapPaths", "paths (⌃ O)", () => _s.SnapPaths, v => _s.SnapPaths = v));
-        snapping.Add(CheckRow("SnapAlignment", "alignment (⌃ K)", () => _s.SnapAlignment, v => _s.SnapAlignment = v));
-        snapping.Add(CheckRow("ConnectLivePath", "connect the live path to existing paths (if overlap of end points).",
-            () => _s.ConnectLivePath, v => _s.ConnectLivePath = v));
+        snapping.Add(NoteLabel("connect the live path to existing paths (if overlap of end points)."));
         snapping.Add(ButtonRow("ResetSnapping", "turn all snapping off",
             () => { _s.ResetSnapping(); RefreshAll(); }));
 
         // GRID:
         var grid = AddSection("Grid", "GRID:");
-        grid.Add(RadioRow("GridShow", null, new[] { "show", "hide" },
-            () => _s.ShowGrid ? 0 : 1, i => _s.ShowGrid = i == 0));
+        grid.Add(SwitchRow("GridShow", "show grid:", () => _s.ShowGrid, v => _s.ShowGrid = v));
         grid.Add(ColorRow("GridColor", "grid color:", () => _s.GridColor, v => _s.GridColor = v));
         grid.Add(PickerRow("GridType", "grid type:", new[]
             {
@@ -369,13 +475,12 @@ public partial class DrawingSettingsPage : ContentPage
                 "▵ triangle vertical", "⬣ hexagon horizontal", "⬢ hexagon vertical",
             },
             () => _s.GridType, v => _s.GridType = v));
-        grid.Add(RadioRow("GridSpacingPreset", "side length presets:",
+        grid.Add(SegmentedRow("GridSpacingPreset", "presets:",
             new[] { "10", "20", "40", "60", "80" },
             () => Array.IndexOf(new[] { 10.0, 20.0, 40.0, 60.0, 80.0 }, _s.GridSpacing),
             i => _s.GridSpacing = new[] { 10.0, 20.0, 40.0, 60.0, 80.0 }[i]));
         grid.Add(EntryRow("GridSpacing", "side length:", () => _s.GridSpacing, v => _s.GridSpacing = v, "pt"));
-        grid.Add(CheckRow("GridSnapping", "grid snapping (⌃ G) — suspends angle snapping",
-            () => _s.GridSnapping, v => _s.GridSnapping = v));
+        grid.Add(NoteLabel("grid snapping (⌃ G) — suspends angle snapping; its toggle is in SNAPPING:"));
 
         // LINE BOWING:
         var bowing = AddSection("LineBowing", "LINE BOWING:");
@@ -385,12 +490,12 @@ public partial class DrawingSettingsPage : ContentPage
             () => _s.BowPeakFlatness, v => _s.BowPeakFlatness = (int)Math.Round(v)));
         bowing.Add(SliderRow("BowMultiplyOffset", "multiply offset: (1x … 2x)", 0, 10,
             () => _s.BowMultiplyOffset, v => _s.BowMultiplyOffset = (int)Math.Round(v)));
-        bowing.Add(RadioRow("BowCornered", "cornered as:", new[] { "round", "hard" },
+        bowing.Add(SegmentedRow("BowCornered", "cornered as:", new[] { "round", "hard" },
             () => _s.BowCorneredAsHard ? 1 : 0, i => _s.BowCorneredAsHard = i == 1));
         bowing.Add(CheckRow("BowMakeCornered", "make cornered:", () => _s.BowMakeCornered, v => _s.BowMakeCornered = v));
-        bowing.Add(RadioRow("BowMode", "bow mode:", new[] { "b-spline", "arc" },
+        bowing.Add(SegmentedRow("BowMode", "bow mode:", new[] { "b-spline", "arc" },
             () => _s.BowModeIsArc ? 1 : 0, i => _s.BowModeIsArc = i == 1));
-        bowing.Add(RadioRow("BowHeightMode", "vertical span measured as:",
+        bowing.Add(SegmentedRow("BowHeightMode", "span:",
             new[] { "% of line length", "fixed distance" },
             () => _s.BowHeightIsPercentage ? 0 : 1, i => _s.BowHeightIsPercentage = i == 0));
         bowing.Add(SliderRow("BowHeightPercent", "vertical span:", 1, 100,
@@ -401,11 +506,11 @@ public partial class DrawingSettingsPage : ContentPage
 
         // CORNER ROUNDING:
         var corner = AddSection("CornerRounding", "CORNER ROUNDING:");
-        corner.Add(RadioRow("CornerRoundingType", null, new[] { "arc", "b-spline", "bevel" },
+        corner.Add(SegmentedRow("CornerRoundingType", "type:", new[] { "arc", "b-spline", "bevel" },
             () => Array.IndexOf(new[] { "arc", "b-spline", "bevel" }, _s.CornerRoundingType),
             i => _s.CornerRoundingType = new[] { "arc", "b-spline", "bevel" }[i]));
         corner.Add(EntryRow("CornerLength", "corner length:", () => _s.CornerLength, v => _s.CornerLength = v, "pt"));
-        corner.Add(RadioRow("CornerLengthPreset", "corner length presets:",
+        corner.Add(SegmentedRow("CornerLengthPreset", "presets:",
             new[] { "5", "10", "20", "30", "40" },
             () => Array.IndexOf(new[] { 5.0, 10.0, 20.0, 30.0, 40.0 }, _s.CornerLength),
             i => _s.CornerLength = new[] { 5.0, 10.0, 20.0, 30.0, 40.0 }[i]));
@@ -419,10 +524,10 @@ public partial class DrawingSettingsPage : ContentPage
 
         // SHADING SHAPES:
         var shading = AddSection("ShadingShapes", "SHADING SHAPES:");
-        shading.Add(RadioRow("ShadingShapesOn", null, new[] { "on", "off" },
-            () => _s.ShadingShapesOn ? 0 : 1, i => _s.ShadingShapesOn = i == 0));
-        shading.Add(RadioRow("StrokesBuildUpShading", "strokes build up shading:", new[] { "on", "off" },
-            () => _s.StrokesBuildUpShading ? 0 : 1, i => _s.StrokesBuildUpShading = i == 0));
+        shading.Add(SwitchRow("ShadingShapesOn", "shading shapes:",
+            () => _s.ShadingShapesOn, v => _s.ShadingShapesOn = v));
+        shading.Add(SwitchRow("StrokesBuildUpShading", "strokes build up shading:",
+            () => _s.StrokesBuildUpShading, v => _s.StrokesBuildUpShading = v));
         shading.Add(NoteLabel("A stroke is not a shape, but instead adds shade."));
 
         // SHAPE KEYS:
@@ -439,10 +544,10 @@ public partial class DrawingSettingsPage : ContentPage
 
         // PERSPECTIVE:
         var persp = AddSection("Perspective", "PERSPECTIVE:");
-        persp.Add(RadioRow("VanishingPointCount", "number of vanishing points:", new[] { "1", "2", "3" },
+        persp.Add(SegmentedRow("VanishingPointCount", "vanishing points:", new[] { "1", "2", "3" },
             () => _s.VanishingPointCount - 1, i => _s.VanishingPointCount = i + 1));
-        persp.Add(RadioRow("VanishingPointGuides", null, new[] { "on", "off" },
-            () => _s.VanishingPointGuides ? 0 : 1, i => _s.VanishingPointGuides = i == 0));
+        persp.Add(SwitchRow("VanishingPointGuides", "guides:",
+            () => _s.VanishingPointGuides, v => _s.VanishingPointGuides = v));
         persp.Add(CheckRow("VpSnapping", "v.p. snapping (⌥ V)", () => _s.VpSnapping, v => _s.VpSnapping = v));
         persp.Add(ButtonRow("ClearStampedLines", "Clear Stamped Lines - ⌥ K", null));
         persp.Add(CheckRow("VpRotate", "rotate:", () => _s.VpRotate, v => _s.VpRotate = v));
@@ -459,56 +564,54 @@ public partial class DrawingSettingsPage : ContentPage
 
         // NOISING OF LINES:
         var noise = AddSection("NoisingOfLines", "NOISING OF LINES:");
-        noise.Add(RadioRow("NoisingOn", null, new[] { "on", "off" },
-            () => _s.NoisingOn ? 0 : 1, i => _s.NoisingOn = i == 0));
+        noise.Add(SwitchRow("NoisingOn", "noising of lines:",
+            () => _s.NoisingOn, v => _s.NoisingOn = v));
         noise.Add(ButtonRow("NoiseConfigure", "configure...", null, enabled: false));
         noise.Add(PlaceholderBox("NoisePreview", "Noised path preview", 67));
-        noise.Add(RadioRow("NoiseTarget", "part of stroke to noise:", new[] { "exterior", "spline" },
+        noise.Add(SegmentedRow("NoiseTarget", "part of stroke to noise:", new[] { "exterior", "spline" },
             () => _s.NoiseTarget == "spline" ? 1 : 0,
             i => _s.NoiseTarget = i == 1 ? "spline" : "exterior"));
 
         // ANCHOR POINTS:
         var anchor = AddSection("AnchorPoints", "ANCHOR POINTS:");
-        anchor.Add(RadioRow("PermanentAnchorShown", "permanent anchor point:", new[] { "show", "hide" },
-            () => _s.PermanentAnchorShown ? 0 : 1, i => _s.PermanentAnchorShown = i == 0));
+        anchor.Add(SwitchRow("PermanentAnchorShown", "permanent anchor point:",
+            () => _s.PermanentAnchorShown, v => _s.PermanentAnchorShown = v));
         anchor.Add(ButtonRow("AnchorResetCenter", "reset to center", null));
-        anchor.Add(RadioRow("UsePermanentAnchor",
-            "use permanent anchor point in place of regular selection anchor point:",
-            new[] { "on", "off" },
-            () => _s.UsePermanentAnchor ? 0 : 1, i => _s.UsePermanentAnchor = i == 0));
+        anchor.Add(SwitchRow("UsePermanentAnchor", "use permanent anchor point:",
+            () => _s.UsePermanentAnchor, v => _s.UsePermanentAnchor = v));
+        anchor.Add(NoteLabel("in place of the regular selection anchor point."));
 
         // LOADED OBJECT:
         var loaded = AddSection("LoadedObject", "LOADED OBJECT:");
         loaded.Add(PlaceholderBox("LoadedObjectPreview", "Loaded object", 73));
-        loaded.Add(RadioRow("LoadedObjectShown", null, new[] { "show", "hide" },
-            () => _s.LoadedObjectShown ? 0 : 1, i => _s.LoadedObjectShown = i == 0));
-        loaded.Add(RadioRow("DabShowsLoadedObject",
-            "Show loaded object on cursor for dab key:", new[] { "on", "off" },
-            () => _s.DabShowsLoadedObject ? 0 : 1, i => _s.DabShowsLoadedObject = i == 0));
+        loaded.Add(SwitchRow("LoadedObjectShown", "loaded object:",
+            () => _s.LoadedObjectShown, v => _s.LoadedObjectShown = v));
+        loaded.Add(SwitchRow("DabShowsLoadedObject", "show on cursor for dab key:",
+            () => _s.DabShowsLoadedObject, v => _s.DabShowsLoadedObject = v));
 
         // LIVE COMBINATORICS:
         var comb = AddSection("LiveCombinatorics", "LIVE COMBINATORICS:");
-        comb.Add(RadioRow("CombinatoricsOn", null, new[] { "on", "off" },
-            () => _s.CombinatoricsOn ? 0 : 1, i => _s.CombinatoricsOn = i == 0));
-        comb.Add(RadioRow("CombineMode", "combine mode ( , . / ):",
+        comb.Add(SwitchRow("CombinatoricsOn", "live combinatorics:",
+            () => _s.CombinatoricsOn, v => _s.CombinatoricsOn = v));
+        comb.Add(SegmentedRow("CombineMode", "combine:",
             new[] { "subtraction", "intersection", "union" },
             () => Array.IndexOf(new[] { "subtraction", "intersection", "union" }, _s.CombineMode),
             i => _s.CombineMode = new[] { "subtraction", "intersection", "union" }[i]));
+        comb.Add(NoteLabel("combine mode keys: , . /"));
         comb.Add(CheckRow("ReceiverDeterminesStyle", "receiver determines style.",
             () => _s.ReceiverDeterminesStyle, v => _s.ReceiverDeterminesStyle = v));
         comb.Add(CheckRow("DepositIfNoOverlap", "deposit if no overlap",
             () => _s.DepositIfNoOverlap, v => _s.DepositIfNoOverlap = v));
         comb.Add(CheckRow("SeparateSubtractionPieces", "separate subtraction pieces",
             () => _s.SeparateSubtractionPieces, v => _s.SeparateSubtractionPieces = v));
-        comb.Add(NoteLabel("union with the last drawn shape if there is overlap (while drawing):"));
-        comb.Add(RadioRow("LiveUnionWithLast", null, new[] { "on", "off" },
-            () => _s.LiveUnionWithLast ? 0 : 1, i => _s.LiveUnionWithLast = i == 0));
-        comb.Add(NoteLabel("(overrides all other settings shown above)."));
+        comb.Add(SwitchRow("LiveUnionWithLast", "union with last drawn shape:",
+            () => _s.LiveUnionWithLast, v => _s.LiveUnionWithLast = v));
+        comb.Add(NoteLabel("if there is overlap (while drawing). (overrides all other settings shown above)."));
 
         // LIVE REPLICATION:
         var repl = AddSection("LiveReplication", "LIVE REPLICATION:");
-        repl.Add(RadioRow("ReplicationOn", null, new[] { "on", "off" },
-            () => _s.ReplicationOn ? 0 : 1, i => _s.ReplicationOn = i == 0));
+        repl.Add(SwitchRow("ReplicationOn", "live replication:",
+            () => _s.ReplicationOn, v => _s.ReplicationOn = v));
         repl.Add(PickerRow("ReplicationMode", "mode:", new[]
             { "radial", "mirror", "2D", "1D", "along brush stroke", "whorl" },
             () => _s.ReplicationMode, v => _s.ReplicationMode = v));
@@ -519,7 +622,7 @@ public partial class DrawingSettingsPage : ContentPage
             () => _s.ReplicationFrameHeight, v => _s.ReplicationFrameHeight = v, "pt"));
         repl.Add(CheckRow("ReplicationGuidelines", "draw guidelines",
             () => _s.ReplicationGuidelines, v => _s.ReplicationGuidelines = v));
-        repl.Add(RadioRow("ReplicationOutput", "replication output is:",
+        repl.Add(SegmentedRow("ReplicationOutput", "output:",
             new[] { "single shape", "multiple" },
             () => _s.ReplicationOutput == "multiple" ? 1 : 0,
             i => _s.ReplicationOutput = i == 1 ? "multiple" : "single shape"));
@@ -536,20 +639,19 @@ public partial class DrawingSettingsPage : ContentPage
         // PALETTE KEYS EXTRA:
         var palette = AddSection("PaletteKeysExtra", "PALETTE KEYS EXTRA:");
         palette.Add(NoteLabel("This enables more functionality for the number keys row:"));
-        palette.Add(RadioRow("ColorArraysOn", "color arrays:", new[] { "on", "off" },
-            () => _s.ColorArraysOn ? 0 : 1, i => _s.ColorArraysOn = i == 0));
-        palette.Add(RadioRow("PushPullOn", "push/pull:", new[] { "on", "off" },
-            () => _s.PushPullOn ? 0 : 1, i => _s.PushPullOn = i == 0));
+        palette.Add(SwitchRow("ColorArraysOn", "color arrays:",
+            () => _s.ColorArraysOn, v => _s.ColorArraysOn = v));
+        palette.Add(SwitchRow("PushPullOn", "push/pull:",
+            () => _s.PushPullOn, v => _s.PushPullOn = v));
 
         // STATUS MESSAGES
         var status = AddSection("StatusMessages", "STATUS MESSAGES");
-        status.Add(RadioRow("StatusMessagesOn", null, new[] { "on", "off" },
-            () => _s.StatusMessagesOn ? 0 : 1, i => _s.StatusMessagesOn = i == 0));
+        status.Add(SwitchRow("StatusMessagesOn", "status messages:",
+            () => _s.StatusMessagesOn, v => _s.StatusMessagesOn = v));
         status.Add(SliderRow("MessageImportance", "message importance: (lowest … highest only)", 1, 3,
             () => _s.MessageImportance, v => _s.MessageImportance = (int)Math.Round(v)));
-        status.Add(RadioRow("JumpToSectionOnCommand",
-            "jump to panel box on relevant command:", new[] { "on", "off" },
-            () => _s.JumpToSectionOnCommand ? 0 : 1, i => _s.JumpToSectionOnCommand = i == 0));
+        status.Add(SwitchRow("JumpToSectionOnCommand", "jump to panel box on command:",
+            () => _s.JumpToSectionOnCommand, v => _s.JumpToSectionOnCommand = v));
 
         // DEBUG
         var debug = AddSection("Debug", "DEBUG");

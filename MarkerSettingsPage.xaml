@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="FloatingMarkerWindows.MarkerSettingsPage"
+             Title="Marker Settings"
+             BackgroundColor="#262628">
+    <!-- The strip's groups are built in code, in FM's panel order:
+         width palette | tip (width / height / angle) | paint |
+         brush tip | representation. -->
+    <Grid x:Name="StripRoot" Padding="8,5" />
+</ContentPage>

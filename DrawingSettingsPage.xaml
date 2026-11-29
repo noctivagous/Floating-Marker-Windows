@@ -7,14 +7,17 @@
     <Grid RowDefinitions="Auto,*">
         <!-- Jump bar: FM builds a "Jump to Section..." popup from the
              panel-box labels (InkAndLineSettingsManager.compileListOfPanelBoxes);
-             here it is a native Picker over the same section list. -->
+             here it is a native Picker over the same section list.
+             Label and dropdown share one line: the Picker carries no
+             Title of its own (a Title renders as a header line above
+             the dropdown box, pushing it off the label's line). -->
         <Grid Grid.Row="0" ColumnDefinitions="Auto,*" Padding="10,8" ColumnSpacing="8"
               BackgroundColor="#323234">
             <Label Text="Jump to Section" TextColor="#F2F2F2" FontSize="13"
                    VerticalOptions="Center" />
             <Picker x:Name="JumpPicker" Grid.Column="1" AutomationId="SectionJumpPicker"
-                    Title="Jump to Section" TextColor="#F2F2F2" FontSize="13"
-                    BackgroundColor="#3A3A3C" />
+                    TextColor="#F2F2F2" FontSize="13"
+                    BackgroundColor="#3A3A3C" VerticalOptions="Center" />
         </Grid>
         <ScrollView x:Name="SectionScroll" Grid.Row="1" AutomationId="DrawingSettingsScroll">
             <VerticalStackLayout x:Name="SectionStack" Spacing="10" Padding="10" />
