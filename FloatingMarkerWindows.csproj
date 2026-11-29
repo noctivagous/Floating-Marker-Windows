@@ -65,6 +65,13 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<!-- The engine test runner is a separate project; its sources
+		     are not part of the app. -->
+		<Compile Remove="EngineTests\**\*.cs" />
+		<None Remove="EngineTests\**\*" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
 		<PackageReference Include="SkiaSharp.Views.Maui.Controls" Version="3.119.0" />
 		<PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="10.0.0" />

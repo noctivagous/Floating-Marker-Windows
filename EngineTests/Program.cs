@@ -1,0 +1,404 @@
+using FloatingMarkerWindows.Engine;
+using SkiaSharp;
+
+// Engine tests translated from NibGlider's tests/composite-path.test.mjs
+// (the geometry-substrate blocks: splineInterpolation,
+// compositeExpansion, bowPeakPoints, three-point arcs, closed seams).
+// The .mjs file's remaining blocks test NibGlider's own engine,
+// drawing session, keymap and Paper.js integration — not the substrate
+// — and are not translated. Same inputs, same expected geometry, float
+// tolerance 1e-9 unless the original used a looser bound.
+//
+// Three TipSweep tests are new (the sweep is FM behaviour, not NG).
+
+var passed = 0;
+var failed = 0;
+var failures = new List<string>();
+
+void Check(string name, Action body)
+{
+    try
+    {
+        body();
+        passed++;
+        Console.WriteLine($"PASS {name}");
+    }
+    catch (Exception ex)
+    {
+        failed++;
+        failures.Add($"{name}: {ex.Message}");
+        Console.WriteLine($"FAIL {name}: {ex.Message}");
+    }
+}
+
+static void Assert(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}
+
+static void Near(double actual, double expected, double tol, string what) =>
+    Assert(Math.Abs(actual - expected) <= tol, $"{what}: {actual} != {expected} (tol {tol})");
+
+static void NearPoint(Vec2 actual, Vec2 expected, double tol, string what) =>
+    Assert(Vec2.Distance(actual, expected) <= tol,
+        $"{what}: ({actual.X},{actual.Y}) != ({expected.X},{expected.Y}) (tol {tol})");
+
+static PathPoint Pt(string id, double x, double y, PointKind kind = PointKind.BSpline,
+    SegmentKind? outgoing = null, CornerParams? corner = null, BowedParams? bow = null) => new()
+{
+    Id = id, X = x, Y = y, Kind = kind,
+    Corner = corner,
+    Outgoing = outgoing is null && bow is null ? null
+        : new SegmentParams(outgoing ?? SegmentKind.Inherit, bow),
+};
+
+static CompositePath PathOf(bool closed, params PathPoint[] points)
+{
+    var path = new CompositePath { Id = "fixture", Closed = closed };
+    path.Points.AddRange(points);
+    return path;
+}
+
+static void Distinct(IReadOnlyList<Vec2> points, bool closed)
+{
+    for (var i = 1; i < points.Count; i++)
+        Assert(Vec2.Distance(points[i - 1], points[i]) > 1e-9, "consecutive samples distinct");
+    if (closed && points.Count > 1)
+        Assert(Vec2.Distance(points[0], points[^1]) > 1e-9, "no duplicated seam sample");
+    Assert(points.All(p => p.IsFinite), "all samples finite");
+}
+
+// ---- splineInterpolation ----
+
+Check("clamped splines interpolate endpoints, preserve repeated-control cusps, adapt density", () =>
+{
+    var controls = new[]
+    {
+        new Vec2(0, 0), new Vec2(100, 0), new Vec2(100, 0), new Vec2(100, 0), new Vec2(100, 100),
+    };
+    var samples = SplineInterpolation.SampleBSpline(controls);
+    Assert(samples[0] == controls[0], "first sample is first control");
+    Assert(samples[^1] == controls[^1], "last sample is last control");
+    var corner = samples.FindIndex(p => Vec2.Distance(p, controls[1]) < 1e-9);
+    Assert(corner > 0 && corner < samples.Count - 1, "cusp sample exists mid-run");
+    Near(samples[corner - 1].Y, 0, 1e-9, "sample before cusp on the incoming leg");
+    Near(samples[corner + 1].X, 100, 1e-9, "sample after cusp on the outgoing leg");
+    var smooth = new[] { new Vec2(0, 0), new Vec2(0, 100), new Vec2(100, -100), new Vec2(100, 0) };
+    var coarse = SplineInterpolation.SampleBSpline(smooth, false, new SamplingOptions(Tolerance: 2));
+    var fine = SplineInterpolation.SampleBSpline(smooth, false, new SamplingOptions(Tolerance: 0.1));
+    Assert(fine.Count > coarse.Count, "finer tolerance samples more densely");
+    var threw = false;
+    try { SplineInterpolation.SampleBSpline(smooth, false, new SamplingOptions(Tolerance: 0)); }
+    catch (ArgumentException) { threw = true; }
+    Assert(threw, "zero tolerance throws");
+});
+
+// ---- compositeExpansion ----
+
+Check("expansion uses one spline control, three hard controls, two radius-free rounded controls", () =>
+{
+    var source = PathOf(false,
+        Pt("a", 0, 0), Pt("b", 100, 0, PointKind.HardCorner), Pt("c", 100, 100, PointKind.RoundedCorner));
+    var commands = CompositeExpansion.ExpandCompositePoints(source);
+    var spline = (CenterlineCommand.SplineControls)commands[0];
+    var controls = spline.Points;
+    Assert(controls.Count(p => p.X == 0 && p.Y == 0) == 1, "one control at a");
+    Assert(controls.Count(p => p.X == 100 && p.Y == 0) == 3, "three controls at hard corner");
+    Assert(controls.Count(p => p.X == 100 && p.Y == 100) == 2, "two controls at rounded corner");
+    Assert(source.Points.Count == 3 && source.Points[1].Kind == PointKind.HardCorner,
+        "input not mutated");
+});
+
+Check("explicit lines stay exact; closed sharp paths have no redundant seam", () =>
+{
+    var source = PathOf(true,
+        Pt("a", 0, 0, PointKind.HardCorner, SegmentKind.Line),
+        Pt("b", 100, 0, PointKind.HardCorner, SegmentKind.Line),
+        Pt("c", 100, 100, PointKind.HardCorner, SegmentKind.Line));
+    var geometry = CompositeExpansion.ResolveCompositePath(source);
+    Assert(geometry.Count == 3, $"exactly 3 samples (got {geometry.Count})");
+    Assert(geometry[0] == new Vec2(0, 0) && geometry[1] == new Vec2(100, 0) &&
+           geometry[2] == new Vec2(100, 100), "samples are the corners, in order");
+    Distinct(geometry, true);
+});
+
+Check("rounded radius produces tangent arc endpoints, clamps long trims, supports bevel/B-spline", () =>
+{
+    foreach (var rounding in new[] { CornerRounding.Arc, CornerRounding.Bevel, CornerRounding.BSpline })
+    {
+        var corner = new CornerParams(rounding, 12);
+        var source = PathOf(false,
+            Pt("a", 0, 0, PointKind.HardCorner, SegmentKind.Line),
+            Pt("b", 100, 0, PointKind.RoundedCorner, SegmentKind.Line, corner),
+            Pt("c", 100, 100, PointKind.HardCorner, SegmentKind.Line));
+        var points = CompositeExpansion.ResolveCompositePath(source, new SamplingOptions(Tolerance: 0.1));
+        Assert(points.Any(p => Vec2.Distance(p, new Vec2(88, 0)) < 1e-8),
+            $"{rounding}: entry trim point (88,0) sampled");
+        Assert(points.Any(p => Vec2.Distance(p, new Vec2(100, 12)) < 1e-8),
+            $"{rounding}: exit trim point (100,12) sampled");
+        Assert(corner.Radius == 12, "corner record not mutated");
+        Distinct(points, false);
+        var clamped = PathOf(false,
+            Pt("a", 0, 0, PointKind.HardCorner, SegmentKind.Line),
+            Pt("b", 100, 0, PointKind.RoundedCorner, SegmentKind.Line,
+                new CornerParams(rounding, 1000)),
+            Pt("c", 100, 100, PointKind.HardCorner, SegmentKind.Line));
+        var commands = CompositeExpansion.ExpandCompositePoints(clamped);
+        Assert(commands.OfType<CenterlineCommand.Line>()
+                .Any(c => Vec2.Distance(c.To, new Vec2(50, 0)) < 1e-8),
+            $"{rounding}: oversized radius trims clamp to half the leg");
+    }
+});
+
+Check("periodic curves close smoothly; coincident input produces finite distinct output", () =>
+{
+    var source = PathOf(true,
+        Pt("a", 0, 0), Pt("b", 100, 0), Pt("c", 100, 100), Pt("d", 0, 100));
+    var first = CompositeExpansion.ExpandCompositePoints(source)[0];
+    Assert(first is CenterlineCommand.SplineControls { Closed: true },
+        "whole closed path is one periodic spline command");
+    var geometry = CompositeExpansion.ResolveCompositePath(source, new SamplingOptions(Tolerance: 0.05));
+    Assert(geometry.Count > 8, "periodic curve sampled densely");
+    Distinct(geometry, true);
+    var samples = SplineInterpolation.SampleBSpline(
+        Enumerable.Range(0, 6).Select(_ => new Vec2(10, 20)).ToList());
+    Assert(samples.Count == 1 && samples[0] == new Vec2(10, 20),
+        "coincident controls collapse to the single point");
+});
+
+// ---- bowed segments ----
+
+static PathPoint BowedPoint(string id, double x, double y, PointKind corner, BowedParams bow) =>
+    Pt(id, x, y, corner, SegmentKind.BowedLine, null, bow);
+
+Check("bowed peaks offset to the facing side and flip with facing", () =>
+{
+    var peakA = CompositeExpansion.BowPeakPoints(new Vec2(0, 0), new Vec2(100, 0),
+        BowedParams.LegacyDefaults with { Facing = 'A' });
+    var peakB = CompositeExpansion.BowPeakPoints(new Vec2(0, 0), new Vec2(100, 0),
+        BowedParams.LegacyDefaults with { Facing = 'B' });
+    Assert(peakA.Count == 1, "one peak");
+    Assert(peakA[0] == new Vec2(50, -10), "facing A peak at (50,-10)");
+    Assert(peakB[0] == new Vec2(50, 10), "facing B peak at (50,10)");
+    foreach (var facing in new[] { 'A', 'B' })
+    {
+        var source = PathOf(false,
+            BowedPoint("p1", 0, 0, PointKind.HardCorner,
+                BowedParams.LegacyDefaults with { Facing = facing }),
+            Pt("p2", 100, 0));
+        var geometry = CompositeExpansion.ResolveCompositePath(source);
+        var extreme = facing == 'A' ? geometry.Min(p => p.Y) : geometry.Max(p => p.Y);
+        Assert(Math.Abs(extreme) > 3, $"facing {facing} bows off the chord");
+        Assert(Math.Abs(Math.Abs(extreme) - 10) < 1, $"facing {facing} peaks near 10pt");
+        Distinct(geometry, false);
+    }
+});
+
+Check("bowed amplitude honors percent versus absolute units", () =>
+{
+    var percent = CompositeExpansion.BowPeakPoints(new Vec2(0, 0), new Vec2(200, 0),
+        BowedParams.LegacyDefaults with { Amplitude = 10 });
+    var absolute = CompositeExpansion.BowPeakPoints(new Vec2(0, 0), new Vec2(200, 0),
+        BowedParams.LegacyDefaults with { Amplitude = 10, AmplitudeIsPercent = false });
+    Near(Math.Abs(percent[0].Y), 20, 1e-9, "10% of a 200 chord");
+    Near(Math.Abs(absolute[0].Y), 10, 1e-9, "10pt absolute");
+    var shifted = CompositeExpansion.BowPeakPoints(new Vec2(0, 0), new Vec2(100, 0),
+        BowedParams.LegacyDefaults with { PeakLocation = 0.25, PeakLocationMultiplier = 2 });
+    Assert(shifted[0] == new Vec2(50, -10), "peak base tracks peakLocation x multiplier");
+});
+
+Check("dual peaks straddle and cornered apexes repeat the peak", () =>
+{
+    var from = new Vec2(0, 0);
+    var to = new Vec2(100, 0);
+    var dual = BowedParams.LegacyDefaults with { DualDistance = 0.4 };
+    Assert(CompositeExpansion.BowPeakPoints(from, to, dual).Count == 2, "dual = 2 peaks");
+    Assert(CompositeExpansion.BowPeakPoints(from, to,
+        dual with { CorneredApex = CorneredApex.Rounded }).Count == 4, "dual rounded = 4");
+    Assert(CompositeExpansion.BowPeakPoints(from, to,
+        dual with { CorneredApex = CorneredApex.Hard }).Count == 6, "dual hard = 6");
+    Assert(CompositeExpansion.BowPeakPoints(from, to,
+        BowedParams.LegacyDefaults with { CorneredApex = CorneredApex.Hard }).Count == 3,
+        "single hard = 3");
+    var peaks = CompositeExpansion.BowPeakPoints(from, to, dual);
+    Assert(peaks[0].X < 50 && peaks[1].X > 50, "peaks straddle the midpoint");
+    Near(peaks[0].X + peaks[1].X, 100, 1e-9, "peaks symmetric");
+    Near(peaks[0].Y, peaks[1].Y, 1e-9, "peaks level");
+    var source = PathOf(false,
+        BowedPoint("p1", 0, 0, PointKind.HardCorner, dual), Pt("p2", 100, 0));
+    var cubics = CompositeExpansion.ExpandCompositePoints(source)
+        .OfType<CenterlineCommand.Cubic>().ToList();
+    Assert(cubics.Count == 2, "dual bow resolves as two cubics");
+    Assert(cubics[0].From == new Vec2(0, 0), "first cubic opens at the start");
+    Assert(cubics[1].To == new Vec2(100, 0), "second cubic ends at the end");
+    var geometry = CompositeExpansion.ResolveCompositePath(source);
+    Distinct(geometry, false);
+    var low = geometry.Min(p => p.Y);
+    Assert(low < -9 && low > -13, $"dual saddle depth bounded (got {low})");
+});
+
+// ---- three-point arcs ----
+
+Check("three-point arcs stay on their circle; collinear triples fall back to a line", () =>
+{
+    var arc = SplineInterpolation.SampleCircleThrough3(
+        new Vec2(0, 0), new Vec2(1, 1), new Vec2(2, 0));
+    Assert(arc.Count > 2, "arc sampled");
+    foreach (var p in arc)
+        Assert(Math.Abs(Math.Sqrt(Math.Pow(p.X - 1, 2) + Math.Pow(p.Y, 2)) - 1) < 0.3,
+            $"on circle: {p.X},{p.Y}");
+    Assert(arc[0] == new Vec2(0, 0), "arc starts exact");
+    Assert(arc[^1] == new Vec2(2, 0), "arc ends exact");
+    var flat = SplineInterpolation.SampleCircleThrough3(
+        new Vec2(0, 0), new Vec2(50, 0), new Vec2(100, 0));
+    Assert(flat.All(p => Math.Abs(p.Y) < 1e-6), "collinear triple stays on the chord");
+    Assert(flat.All(p => p.IsFinite), "collinear triple finite");
+    // Arc pair inside a path: circle through (0,0), (100,0), (200,100):
+    // center (50,150).
+    var source = PathOf(false,
+        Pt("p1", 0, 0, PointKind.HardCorner),
+        Pt("p2", 100, 0, PointKind.ArcByThreeStart, SegmentKind.Arc),
+        Pt("p3", 200, 100, PointKind.ArcByThreeEnd, SegmentKind.Line),
+        Pt("p4", 300, 100, PointKind.HardCorner, SegmentKind.Line));
+    var commands = CompositeExpansion.ExpandCompositePoints(source);
+    var arcCubics = commands.OfType<CenterlineCommand.Cubic>().ToList();
+    Assert(arcCubics.Count > 0, "the arc resolves as cubics");
+    NearPoint(arcCubics[0].From, new Vec2(0, 0), 1e-9, "the arc opens at the anchor");
+    var radius = Math.Sqrt(50 * 50 + 150 * 150);
+    var geometry = CompositeExpansion.ResolveCompositePath(source);
+    Distinct(geometry, false);
+    Assert(geometry[0] == new Vec2(0, 0), "geometry starts at the anchor");
+    foreach (var p in geometry)
+    {
+        if (p.X <= 200)
+            Assert(Math.Abs(Vec2.Distance(p, new Vec2(50, 150)) - radius) < 1,
+                $"on the hand-derived circle: {p.X},{p.Y}");
+    }
+});
+
+Check("arc-mode bows resolve onto their circle", () =>
+{
+    var source = PathOf(false,
+        BowedPoint("p1", 0, 0, PointKind.HardCorner,
+            BowedParams.LegacyDefaults with { IsArc = true }),
+        Pt("p2", 100, 0));
+    var commands = CompositeExpansion.ExpandCompositePoints(source);
+    Assert(commands.OfType<CenterlineCommand.Cubic>().Any(), "arc-mode bow resolves as cubics");
+    // Hand-derived circle for (0,0), (50,-10), (100,0): center (50,120), R 130.
+    var geometry = CompositeExpansion.ResolveCompositePath(source);
+    Distinct(geometry, false);
+    foreach (var p in geometry)
+        Assert(Math.Abs(Vec2.Distance(p, new Vec2(50, 120)) - 130) < 1,
+            $"on circle: {p.X},{p.Y}");
+});
+
+Check("degenerate bowed chords and unfinished arcs stay finite", () =>
+{
+    var peaks = CompositeExpansion.BowPeakPoints(new Vec2(5, 5), new Vec2(5, 5),
+        BowedParams.LegacyDefaults);
+    Assert(peaks.Count == 1 && peaks[0] == new Vec2(5, 5), "degenerate chord emits its point");
+    var coincident = PathOf(false,
+        BowedPoint("p1", 5, 5, PointKind.HardCorner, BowedParams.LegacyDefaults),
+        Pt("p2", 5, 5));
+    CompositeExpansion.ResolveCompositePath(coincident); // must not throw
+    var threw = false;
+    try
+    {
+        CompositeExpansion.ResolveCompositePath(PathOf(false,
+            Pt("p1", 0, 0, PointKind.HardCorner),
+            Pt("p2", 60, 0, PointKind.ArcByThreeStart, SegmentKind.Arc)));
+    }
+    catch (ArgumentException) { threw = true; }
+    Assert(threw, "an unpaired arc start never validates");
+});
+
+Check("bowed and arc segments work across closed seams and keep target trims", () =>
+{
+    var seam = PathOf(true,
+        Pt("p1", 0, 0, PointKind.RoundedCorner, SegmentKind.BSpline,
+            new CornerParams(CornerRounding.Arc, 10)),
+        Pt("p2", 100, 0, PointKind.HardCorner),
+        BowedPoint("p3", 100, 100, PointKind.HardCorner,
+            BowedParams.LegacyDefaults with
+            {
+                Facing = 'B', Amplitude = 20, AmplitudeIsPercent = false,
+            }));
+    var seamCubics = CompositeExpansion.ExpandCompositePoints(seam)
+        .OfType<CenterlineCommand.Cubic>().ToList();
+    Assert(seamCubics.Count > 0, "the seam bow resolves as cubics");
+    var seamTo = seamCubics[0].To;
+    Assert(Vec2.Distance(seamTo, new Vec2(0, 0)) > 1e-6, "seam lands on the post-trim entry");
+    Assert(Vec2.Distance(seamTo, new Vec2(0, 0)) < 150, "post-trim entry is near the corner");
+    var closedBow = CompositeExpansion.ResolveCompositePath(seam);
+    Distinct(closedBow, true);
+
+    var seamArc = PathOf(true,
+        Pt("p1", 0, 100, PointKind.ArcByThreeEnd, SegmentKind.Line),
+        Pt("p2", 0, 0, PointKind.HardCorner),
+        Pt("p3", 100, 0, PointKind.HardCorner),
+        Pt("p4", 100, 100, PointKind.ArcByThreeStart, SegmentKind.Arc));
+    var seamArcCubics = CompositeExpansion.ExpandCompositePoints(seamArc)
+        .OfType<CenterlineCommand.Cubic>().ToList();
+    Assert(seamArcCubics.Count > 0, "the seam arc resolves as cubics");
+    NearPoint(seamArcCubics[^1].To, new Vec2(0, 100), 1e-9, "the seam arc closes at its end");
+    var closedArc = CompositeExpansion.ResolveCompositePath(seamArc);
+    Distinct(closedArc, true);
+
+    var lineIntoArc = PathOf(true,
+        Pt("p1", 0, 0, PointKind.HardCorner, SegmentKind.Line),
+        Pt("p2", 100, 0, PointKind.ArcByThreeStart, SegmentKind.Arc),
+        Pt("p3", 100, 100, PointKind.ArcByThreeEnd, SegmentKind.Line),
+        Pt("p4", 0, 100));
+    Assert(CompositeExpansion.ExpandCompositePoints(lineIntoArc)
+        .OfType<CenterlineCommand.Cubic>().Any(), "an arc triple at the seam resolves");
+    Distinct(CompositeExpansion.ResolveCompositePath(lineIntoArc), true);
+});
+
+// ---- TipSweep (new; FM behaviour, not NG) ----
+
+Check("distance resampling walks arc length and keeps endpoints", () =>
+{
+    var spine = new List<Vec2> { new(0, 0), new(100, 0), new(100, 100) };
+    var resampled = TipSweep.ResampleByDistance(spine, 30);
+    Assert(resampled[0] == new Vec2(0, 0), "starts at the start");
+    Assert(resampled[^1] == new Vec2(100, 100), "ends at the end");
+    Assert(resampled.Contains(new Vec2(90, 0)) && resampled.Contains(new Vec2(100, 20)),
+        "steps land at 30-unit arc-length intervals around the corner");
+    Assert(resampled.Count == 8,
+        $"0,30,60,90 along the first leg, 120,150,180 along the second, plus the end (got {resampled.Count})");
+});
+
+Check("rectangle tip sweep outlines the swept band", () =>
+{
+    var samples = new List<StrokeSample>();
+    for (var x = 0.0; x <= 100; x += 10)
+        samples.Add(new StrokeSample(new Vec2(x, 0), 20, 10, 0, TipShape.Rectangle));
+    var outline = TipSweep.BuildOutline(samples);
+    Assert(!outline.IsEmpty, "outline built");
+    var bounds = outline.Bounds;
+    Near(bounds.Left, -10, 0.6, "left edge at first tip's left");
+    Near(bounds.Right, 110, 0.6, "right edge at last tip's right");
+    Near(bounds.Top, -5, 0.6, "top edge at tip half-height");
+    Near(bounds.Bottom, 5, 0.6, "bottom edge at tip half-height");
+    Assert(TipSweep.ToSvgPathData(outline).StartsWith("M"), "outline serializes to path data");
+});
+
+Check("a single sample is a dab: the tip's own outline", () =>
+{
+    var outline = TipSweep.BuildOutline(new List<StrokeSample>
+    {
+        new(new Vec2(50, 50), 40, 20, 0, TipShape.Ellipse),
+    });
+    var bounds = outline.Bounds;
+    Near(bounds.Width, 40, 1.5, "dab width is the tip width");
+    Near(bounds.Height, 20, 1.5, "dab height is the tip height");
+    Near(bounds.MidX, 50, 0.6, "dab centred on the point");
+});
+
+Console.WriteLine($"TESTS: {passed + failed} run, {passed} passed, {failed} failed");
+if (failures.Count > 0)
+{
+    Console.WriteLine("FAILURES:");
+    foreach (var failure in failures) Console.WriteLine($"  {failure}");
+}
+return failed == 0 ? 0 : 1;

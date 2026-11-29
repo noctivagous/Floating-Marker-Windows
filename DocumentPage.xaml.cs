@@ -1,5 +1,7 @@
+using Microsoft.Maui.Storage;
 using SkiaSharp;
 using SkiaSharp.Views.Maui;
+using FloatingMarkerWindows.Engine;
 #if WINDOWS
 using Windows.System;
 #endif
@@ -18,6 +20,26 @@ namespace FloatingMarkerWindows;
 //   Keyboard:  Ctrl+K (FM uses Command+K; Windows uses Ctrl+K)
 // K and L keep those FM drawer bindings, so cursor movement is the arrow
 // keys plus H (left) and J (down); K/L are not also HJKL movement keys.
+//
+// Drawing keys (fourth pass), from FM's Keyboard Panel definitions and
+// LineWorkInteractionEntity's key presses. FM's scheme: a point key
+// deposits a point at the cursor (the "current point in the active
+// layer"), retyping the trailing live point to the pressed kind; End
+// deposits the stroke onto the page. This build keeps the user-visible
+// contract — one key-click at the cursor deposits one point of that
+// kind — without FM's trailing rubber point:
+//   F  B-Spline point        S  Smoothed point (bSpline deposit)
+//   D  Rounded Corner        G  Hard Corner
+//   E  Rounded Corner Bow, facing A    C  Rounded Corner Bow, facing B
+//   T  Hard Corner Bow, facing A       B  Hard Corner Bow, facing B
+//   A  End (finish + deposit the stroke)   R  Complete Shape (finish closed)
+//   W  Stamp Line (deposit, keep drawing from the last point)
+//   Q / Escape  Quit the live stroke (cancel)
+//   Backspace  Erase the last live point
+//   Z  Undo (when not drawing; while drawing Z erases the last point,
+//      as on NibGlider's spline board)   X  Redo
+//   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y  Undo / Redo
+//   Ctrl+S  Save .fmkr    Ctrl+O  Open .fmkr
 public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
@@ -41,6 +63,14 @@ public partial class DocumentPage : ContentPage
     private string _lastKey = "—";
     private string _lastSetting = "";
     private string _activeLayer = "Layer 1";
+
+    // The document and the live (in-progress) stroke. Committed
+    // strokes live in the document model on their layers; the live
+    // stroke is the point list being key-clicked together.
+    private readonly FmDocument _document = FmDocument.CreateDefault();
+    private readonly List<DocPoint> _livePoints = new();
+    private DocStroke? _liveStrokeCache;
+    private string? _currentFilePath;
     private string _inkColorName = "Black";
     private bool _inkOpen = true;
     private bool _layersOpen = true;
@@ -70,7 +100,20 @@ public partial class DocumentPage : ContentPage
         UpdateStatus();
         DrawingSettings.Current.PropertyChanged += OnDrawingSettingsChanged;
         MarkerSettings.Current.PropertyChanged += OnMarkerSettingsChanged;
-        Loaded += (_, _) => AttachNativeKeyHandlers();
+        _document.Changed += OnDocumentChanged;
+        Loaded += (_, _) =>
+        {
+            AttachNativeKeyHandlers();
+            // Opening a file passed on the command line is the Windows
+            // convention for "open with"; it also gives the round-trip
+            // test a deterministic reopen path.
+            var argPath = Environment.GetCommandLineArgs()
+                .Skip(1)
+                .FirstOrDefault(a => a.EndsWith(".fmkr", StringComparison.OrdinalIgnoreCase) &&
+                                     File.Exists(a));
+            if (argPath is not null)
+                LoadDocumentFromPath(argPath);
+        };
         Appearing += (_, _) => AttachNativeKeyHandlers();
         HandlerChanged += (_, _) => AttachNativeKeyHandlers();
     }
@@ -79,6 +122,8 @@ public partial class DocumentPage : ContentPage
 
     private void BuildTitlebarControls()
     {
+        AddChip("Open", "OpenChip", () => _ = OpenDocumentAsync());
+        AddChip("Save", "SaveChip", () => _ = SaveDocumentAsync());
         AddChip("Ink Tray · K", "InkTrayChip",
             () => HandleKeyClick(new KeyStroke("K", false, false), KeySource.Control, false));
         AddChip("Layers · L", "LayersChip",
@@ -202,38 +247,84 @@ public partial class DocumentPage : ContentPage
             swatch.Stroke = name == _inkColorName ? Colors.White : Colors.Transparent;
     }
 
-    private void BuildLayers()
+    // Layer rows are the document's real layers, topmost first (the
+    // drawer lists Layer 3 above Layer 1, as FM's panel does). A row
+    // tap makes the layer active; the row's right-hand toggle shows or
+    // hides the layer — hidden layers' strokes do not render.
+    private void BuildLayers() => RebuildLayerRows();
+
+    private void RebuildLayerRows()
     {
-        foreach (var layer in new[] { "Layer 3", "Layer 2", "Layer 1" })
+        LayerRows.Clear();
+        _layerViews.Clear();
+        for (var index = _document.Layers.Count - 1; index >= 0; index--)
         {
+            var layer = _document.Layers[index];
+            var capturedIndex = index;
+            var nameLabel = new Label
+            {
+                Text = layer.Name,
+                TextColor = Colors.White,
+                FontSize = 13,
+                VerticalOptions = LayoutOptions.Center,
+            };
+            var visLabel = new Label
+            {
+                Text = layer.IsHidden ? "Hidden" : "Shown",
+                TextColor = Color.FromArgb("#C9C9CC"),
+                FontSize = 11,
+                VerticalOptions = LayoutOptions.Center,
+            };
+            var visToggle = new Border
+            {
+                AutomationId = $"LayerVis{layer.Name.Replace(" ", "")}",
+                Padding = new Thickness(7, 3),
+                BackgroundColor = Color.FromArgb("#2C2C2E"),
+                Stroke = Color.FromArgb("#5A5A5E"),
+                StrokeThickness = 1,
+                Content = visLabel,
+            };
+            SemanticProperties.SetDescription(visToggle, $"Toggle {layer.Name} visibility");
+            visToggle.GestureRecognizers.Add(new TapGestureRecognizer
+            {
+                Command = new Command(() =>
+                {
+                    _document.SetLayerHidden(capturedIndex,
+                        !_document.Layers[capturedIndex].IsHidden);
+                }),
+            });
+            var grid = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitionCollection
+                {
+                    new ColumnDefinition(GridLength.Star),
+                    new ColumnDefinition(GridLength.Auto),
+                },
+            };
+            grid.Add(nameLabel, 0, 0);
+            grid.Add(visToggle, 1, 0);
             var row = new Border
             {
-                AutomationId = $"LayerRow{layer.Replace(" ", "")}",
+                AutomationId = $"LayerRow{layer.Name.Replace(" ", "")}",
                 HeightRequest = 40,
                 Padding = new Thickness(9, 6),
                 BackgroundColor = ControlBackground,
                 Stroke = Color.FromArgb("#5A5A5E"),
                 StrokeThickness = 1,
-                Content = new Label
-                {
-                    Text = layer,
-                    TextColor = Colors.White,
-                    FontSize = 13,
-                    VerticalOptions = LayoutOptions.Center,
-                },
+                Content = grid,
             };
-            SemanticProperties.SetDescription(row, layer);
-            var captured = layer;
+            SemanticProperties.SetDescription(row, layer.Name);
             row.GestureRecognizers.Add(new TapGestureRecognizer
             {
                 Command = new Command(() =>
                 {
-                    _activeLayer = captured;
+                    _document.ActiveLayerIndex = capturedIndex;
+                    _activeLayer = _document.ActiveLayer.Name;
                     RefreshLayerRows();
                     UpdateStatus();
                 }),
             });
-            _layerViews[layer] = row;
+            _layerViews[layer.Name] = row;
             LayerRows.Add(row);
         }
         RefreshLayerRows();
@@ -245,6 +336,17 @@ public partial class DocumentPage : ContentPage
             row.BackgroundColor = name == _activeLayer
                 ? Color.FromArgb("#155A9E")
                 : ControlBackground;
+    }
+
+    private void OnDocumentChanged()
+    {
+        Dispatcher.Dispatch(() =>
+        {
+            _activeLayer = _document.ActiveLayer.Name;
+            RebuildLayerRows();
+            PaperCanvas.InvalidateSurface();
+            UpdateStatus();
+        });
     }
 
     private void BuildMagnificationOptions()
@@ -483,7 +585,23 @@ public partial class DocumentPage : ContentPage
                 ? $"Shift+{identity}"
                 : identity;
 
-        if (stroke.Control && identity == "K")
+        if (stroke.Control && identity == "Z")
+        {
+            if (stroke.Shift) _document.Redo(); else _document.Undo();
+        }
+        else if (stroke.Control && identity == "Y")
+        {
+            _document.Redo();
+        }
+        else if (stroke.Control && identity == "S")
+        {
+            _ = SaveDocumentAsync();
+        }
+        else if (stroke.Control && identity == "O")
+        {
+            _ = OpenDocumentAsync();
+        }
+        else if (stroke.Control && identity == "K")
         {
             ToggleKeyboardDrawer();
         }
@@ -491,6 +609,11 @@ public partial class DocumentPage : ContentPage
         {
             _shadingOn = !_shadingOn;
             RefreshChipStates();
+        }
+        else if (!stroke.Control && TryDrawingKey(identity))
+        {
+            // Handled by the drawing dispatch (deposit / finish /
+            // cancel / erase / undo / redo).
         }
         else if (!stroke.Control && identity == "K")
         {
@@ -532,6 +655,222 @@ public partial class DocumentPage : ContentPage
 
         UpdateStatus();
         WriteKeyLog(source, stroke, isRepeat);
+    }
+
+    // ---------- drawing (fourth pass) ----------
+
+    // FM's drawing keys, per the Keyboard Panel definitions. Returns
+    // true when the key was a drawing key. See the mapping table at
+    // the top of this file.
+    private bool TryDrawingKey(string identity)
+    {
+        switch (identity)
+        {
+            case "F": DepositPoint(DocPointKind.BSpline); return true;
+            case "S": DepositPoint(DocPointKind.BSpline); return true;
+            case "D": DepositPoint(DocPointKind.RoundedCorner); return true;
+            case "G": DepositPoint(DocPointKind.HardCorner); return true;
+            case "E": DepositPoint(DocPointKind.RoundedCornerBowedLine, CurrentBow(facingA: true)); return true;
+            case "C": DepositPoint(DocPointKind.RoundedCornerBowedLine, CurrentBow(facingA: false)); return true;
+            case "T": DepositPoint(DocPointKind.HardCornerBowedLine, CurrentBow(facingA: true)); return true;
+            case "B": DepositPoint(DocPointKind.HardCornerBowedLine, CurrentBow(facingA: false)); return true;
+            case "A": FinishStroke(closed: false); return true;
+            case "R": FinishStroke(closed: true); return true;
+            case "W": StampStroke(); return true;
+            case "Q": CancelLiveStroke(); return true;
+            case "Escape": CancelLiveStroke(); return true;
+            case "Backspace": EraseLastLivePoint(); return true;
+            case "Z":
+                // While drawing, Z erases the last live point (FM's
+                // Erase Last Live Point); otherwise it is Undo, as the
+                // Keyboard Panel's Z key is captioned.
+                if (_livePoints.Count > 0) EraseLastLivePoint();
+                else _document.Undo();
+                return true;
+            case "X": _document.Redo(); return true;
+            default: return false;
+        }
+    }
+
+    // The bow record for a bowed point key, from the Drawing Settings
+    // Line Bowing values (height % / fixed, peak location on its 1-9
+    // slider scaled to the chord fraction, arc mode, cornered apex).
+    private static DocBow CurrentBow(bool facingA)
+    {
+        var ds = DrawingSettings.Current;
+        return new DocBow(
+            facingA,
+            ds.BowHeightIsPercentage ? ds.BowHeightPercent : ds.BowHeightFixed,
+            ds.BowHeightIsPercentage,
+            Math.Clamp(ds.BowPeakLocation / 9.0, 0, 1),
+            1.0,
+            ds.BowModeIsArc,
+            ds.BowMakeCornered,
+            ds.BowCorneredAsHard,
+            0);
+    }
+
+    private void DepositPoint(DocPointKind kind, DocBow? bow = null)
+    {
+        var ms = MarkerSettings.Current;
+        var ds = DrawingSettings.Current;
+        _livePoints.Add(new DocPoint
+        {
+            X = _cursor.X,
+            Y = _cursor.Y,
+            Kind = kind,
+            AzimuthRad = ms.AzimuthDegrees * Math.PI / 180.0,
+            BrushWidth = ms.BrushWidth,
+            BrushHeight = ms.TipHeight,
+            CornerRoundingType = ds.CornerRoundingType,
+            RoundedCornerSegmentLength = ds.CornerLength,
+            Bow = bow,
+        });
+        PaperCanvas.InvalidateSurface();
+        UpdateStatus();
+    }
+
+    private void FinishStroke(bool closed)
+    {
+        if (_livePoints.Count == 0)
+            return;
+        var ms = MarkerSettings.Current;
+        var stroke = new DocStroke
+        {
+            InkColor = FmkrFile.ToSk(ms.InkColor),
+            Tip = ms.BrushTip,
+            Closed = closed,
+            RepresentationMode = ms.RepresentationMode,
+        };
+        stroke.Points.AddRange(_livePoints);
+        _livePoints.Clear();
+        _liveStrokeCache = null;
+        // CommitStroke fires the document's Changed event, which
+        // redraws the canvas and refreshes the status readout.
+        _document.CommitStroke(stroke);
+    }
+
+    private void StampStroke()
+    {
+        if (_livePoints.Count == 0)
+            return;
+        var last = _livePoints[^1].Clone();
+        FinishStroke(closed: false);
+        _livePoints.Add(last);
+        PaperCanvas.InvalidateSurface();
+        UpdateStatus();
+    }
+
+    private void CancelLiveStroke()
+    {
+        if (_livePoints.Count == 0)
+            return;
+        _livePoints.Clear();
+        _liveStrokeCache = null;
+        PaperCanvas.InvalidateSurface();
+        UpdateStatus();
+    }
+
+    private void EraseLastLivePoint()
+    {
+        if (_livePoints.Count == 0)
+            return;
+        _livePoints.RemoveAt(_livePoints.Count - 1);
+        _liveStrokeCache = null;
+        PaperCanvas.InvalidateSurface();
+        UpdateStatus();
+    }
+
+    // ---------- .fmkr save / open ----------
+
+    private async Task SaveDocumentAsync()
+    {
+        try
+        {
+#if WINDOWS
+            // The native WinUI save picker (the dialog MAUI's
+            // FileSaver wraps; FileSaver itself is not available in
+            // this MAUI band). The chosen path is then written through
+            // FmkrFile.Save, which writes atomically.
+            var name = _currentFilePath is null
+                ? "Untitled"
+                : Path.GetFileNameWithoutExtension(_currentFilePath);
+            var picker = new Windows.Storage.Pickers.FileSavePicker
+            {
+                SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
+                SuggestedFileName = name,
+            };
+            picker.FileTypeChoices.Add("Floating Marker document",
+                new List<string> { ".fmkr" });
+            if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window nativeWindow)
+            {
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(nativeWindow);
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+            }
+            var file = await picker.PickSaveFileAsync();
+            if (file is not null)
+            {
+                FmkrFile.Save(_document, file.Path,
+                    DrawingSettings.Current.DocumentBackground);
+                _currentFilePath = file.Path;
+                _lastSetting = $"Saved {file.Name}";
+            }
+            else
+            {
+                _lastSetting = "Save cancelled";
+            }
+#else
+            _lastSetting = "Save is Windows-only in this build";
+#endif
+        }
+        catch (Exception ex)
+        {
+            _lastSetting = $"Save failed: {ex.GetType().Name}";
+        }
+        UpdateStatus();
+    }
+
+    private async Task OpenDocumentAsync()
+    {
+        try
+        {
+            var options = new PickOptions
+            {
+                PickerTitle = "Open .fmkr",
+                FileTypes = new FilePickerFileType(new Dictionary<DevicePlatform, IEnumerable<string>>
+                {
+                    { DevicePlatform.WinUI, new[] { ".fmkr" } },
+                }),
+            };
+            var result = await FilePicker.Default.PickAsync(options);
+            if (result is not null)
+                LoadDocumentFromPath(result.FullPath);
+            else
+                _lastSetting = "Open cancelled";
+        }
+        catch (Exception ex)
+        {
+            _lastSetting = $"Open failed: {ex.GetType().Name}";
+        }
+        UpdateStatus();
+    }
+
+    private void LoadDocumentFromPath(string path)
+    {
+        try
+        {
+            var loaded = FmkrFile.Load(path);
+            _livePoints.Clear();
+            _liveStrokeCache = null;
+            _currentFilePath = path;
+            _document.ReplaceAll(loaded.Layers, loaded.ActiveLayerIndex);
+            _lastSetting = $"Opened {Path.GetFileName(path)}";
+        }
+        catch (Exception ex)
+        {
+            _lastSetting = $"Open failed: {ex.GetType().Name}";
+        }
+        UpdateStatus();
     }
 
     // Drawing Settings writes DrawingSettings.Current from its own
@@ -644,6 +983,7 @@ public partial class DocumentPage : ContentPage
             $"Last key: {_lastKey} · Cursor: {_cursor.X:0}, {_cursor.Y:0} · " +
             $"Step: {CursorStep:0} · Zoom: {_magnification * 100:0}% · " +
             $"Grid: {settings.GridSpacing:0} pt · " +
+            $"Points: {_livePoints.Count} · Strokes: {_document.StrokeCount} · " +
             $"Selection: none · Layer: {_activeLayer}" +
             (string.IsNullOrEmpty(_lastSetting) ? "" : $" · Set: {_lastSetting}");
     }
@@ -762,6 +1102,18 @@ public partial class DocumentPage : ContentPage
         };
         canvas.DrawRect(0.5f, 0.5f, docWidth - 1, docHeight - 1, border);
 
+        // Committed strokes, layer by layer in file order; hidden
+        // layers do not render. Then the live stroke being key-clicked.
+        foreach (var layer in _document.Layers)
+        {
+            if (layer.IsHidden)
+                continue;
+            foreach (var stroke in layer.Strokes)
+                DrawStroke(canvas, stroke, live: false);
+        }
+        if (_livePoints.Count > 0)
+            DrawStroke(canvas, LiveStroke(), live: true);
+
         // Marker tip outline at the cursor (Marker Settings): the
         // tip's width, height (width x height %), shape and azimuth,
         // stroked in the current ink colour. Azimuth rotates the tip
@@ -815,6 +1167,117 @@ public partial class DocumentPage : ContentPage
         canvas.DrawLine(_cursor.X, _cursor.Y - 13, _cursor.X, _cursor.Y + 13, hair);
         canvas.DrawCircle(_cursor.X, _cursor.Y, 3.5f, hair);
         canvas.Restore();
+    }
+
+    private DocStroke LiveStroke()
+    {
+        if (_liveStrokeCache is not null &&
+            _liveStrokeCache.Points.Count == _livePoints.Count)
+            return _liveStrokeCache;
+        var ms = MarkerSettings.Current;
+        var stroke = new DocStroke
+        {
+            InkColor = FmkrFile.ToSk(ms.InkColor),
+            Tip = ms.BrushTip,
+            RepresentationMode = ms.RepresentationMode,
+        };
+        stroke.Points.AddRange(_livePoints.Select(p => p.Clone()));
+        _liveStrokeCache = stroke;
+        return stroke;
+    }
+
+    // Render one stroke: the tip-swept outline filled with the ink
+    // colour for shape tips; a stroked spine for the uniform-path tip
+    // (FM renders that tip as a plain bezier path, not a shape). If a
+    // stroke's semantic record cannot be resolved (e.g. an unpaired
+    // arc in a file from elsewhere), fall back to a plain polyline
+    // through its points so the picture still shows.
+    private void DrawStroke(SKCanvas canvas, DocStroke stroke, bool live)
+    {
+        var ink = stroke.InkColor;
+        if (live)
+            ink = ink.WithAlpha(190);
+        try
+        {
+            if (stroke.Tip == BrushTipKind.UniformPath)
+            {
+                var spine = stroke.SpineSamples();
+                using var paint = new SKPaint
+                {
+                    Color = ink, IsStroke = true, IsAntialias = true,
+                    StrokeWidth = (float)Math.Max(1, stroke.Points[0].BrushWidth),
+                    StrokeCap = SKStrokeCap.Round,
+                };
+                using var path = new SKPath();
+                if (spine.Count > 0)
+                {
+                    path.MoveTo((float)spine[0].X, (float)spine[0].Y);
+                    foreach (var p in spine.Skip(1))
+                        path.LineTo((float)p.X, (float)p.Y);
+                    if (stroke.Closed)
+                        path.Close();
+                    canvas.DrawPath(path, paint);
+                }
+            }
+            else
+            {
+                var outline = stroke.OutlinePath();
+                if (!outline.IsEmpty)
+                {
+                    using var fill = new SKPaint { Color = ink, IsAntialias = true };
+                    canvas.DrawPath(outline, fill);
+                    using var edge = new SKPaint
+                    {
+                        Color = ink.WithAlpha(255), IsStroke = true, IsAntialias = true,
+                        StrokeWidth = 1f / (float)_magnification,
+                    };
+                    canvas.DrawPath(outline, edge);
+                }
+            }
+        }
+        catch (Exception)
+        {
+            using var fallback = new SKPaint
+            {
+                Color = ink, IsStroke = true, IsAntialias = true,
+                StrokeWidth = 1.5f / (float)_magnification,
+            };
+            using var path = new SKPath();
+            if (stroke.Points.Count > 0)
+            {
+                path.MoveTo((float)stroke.Points[0].X, (float)stroke.Points[0].Y);
+                foreach (var p in stroke.Points.Skip(1))
+                    path.LineTo((float)p.X, (float)p.Y);
+                canvas.DrawPath(path, fallback);
+            }
+        }
+
+        if (live)
+        {
+            // The live spine and its deposited points stay visible
+            // over the swept fill while drawing.
+            using var spinePaint = new SKPaint
+            {
+                Color = ink.WithAlpha(140), IsStroke = true, IsAntialias = true,
+                StrokeWidth = 1.2f / (float)_magnification,
+            };
+            using var spinePath = new SKPath();
+            spinePath.MoveTo((float)_livePoints[0].X, (float)_livePoints[0].Y);
+            foreach (var p in _livePoints.Skip(1))
+                spinePath.LineTo((float)p.X, (float)p.Y);
+            canvas.DrawPath(spinePath, spinePaint);
+            using var dotFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
+            using var dotEdge = new SKPaint
+            {
+                Color = ink, IsStroke = true, IsAntialias = true,
+                StrokeWidth = 1.2f / (float)_magnification,
+            };
+            foreach (var p in _livePoints)
+            {
+                canvas.DrawCircle((float)p.X, (float)p.Y, 3.5f, dotFill);
+                canvas.DrawCircle((float)p.X, (float)p.Y, 3.5f, dotEdge);
+            }
+        }
     }
 
     // ---------- physical keyboard (Windows) ----------
