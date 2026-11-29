@@ -75,13 +75,22 @@
                 </VerticalStackLayout>
             </Border>
 
+            <!-- Keyboard Panel: FM's FMInteriorPanel is borderless and
+                 transparent — no background fill on the drawer, so the
+                 paper shows through around and between the keys; only
+                 the keys carry a fill. The panel anchors to the LEFT
+                 edge of the document window (user direction,
+                 2026-11-29): no left margin or padding, and the host
+                 is start-aligned, so the panel's content begins at the
+                 canvas area's left edge instead of centred. -->
             <Border x:Name="KeyboardDrawer" AutomationId="KeyboardDrawer"
                     HorizontalOptions="Fill" VerticalOptions="End"
-                    HeightRequest="196" Margin="8,0,8,8" Padding="8,6"
-                    BackgroundColor="#242426" Stroke="#5A5A5E" StrokeThickness="1"
+                    HeightRequest="196" Margin="0" Padding="0,6,8,6"
+                    BackgroundColor="Transparent" Stroke="Transparent" StrokeThickness="0"
+                    SemanticProperties.Description="Keyboard Panel"
                    >
                 <Grid x:Name="KeyboardPanelHost" ColumnDefinitions="Auto,12,Auto"
-                      HorizontalOptions="Center" />
+                      HorizontalOptions="Start" />
             </Border>
 
             <Border x:Name="MagnificationMenu" AutomationId="MagnificationMenu"

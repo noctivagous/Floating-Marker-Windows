@@ -420,6 +420,50 @@ Check("arc deposit triple resolves on its circle and re-resolves after a point m
             $"on the moved arc's circle: {p.X},{p.Y}");
 });
 
+Check("selection transform rotates clockwise in screen space about a pivot", () =>
+{
+    // Sixth pass: FM's rotate keys turn the selection clockwise for
+    // the ' key. In y-down document space, (100,0) rotated +90 about
+    // the origin points down: (0,100).
+    NearPoint(SelectionTransform.Rotate(new Vec2(100, 0), new Vec2(0, 0), 90),
+        new Vec2(0, 100), 1e-9, "quarter turn clockwise");
+    NearPoint(SelectionTransform.Rotate(new Vec2(100, 0), new Vec2(0, 0), -90),
+        new Vec2(0, -100), 1e-9, "quarter turn counterclockwise");
+    NearPoint(SelectionTransform.Rotate(new Vec2(100, 50), new Vec2(50, 50), 180),
+        new Vec2(0, 50), 1e-9, "half turn about a pivot");
+    NearPoint(SelectionTransform.Rotate(new Vec2(50, 50), new Vec2(50, 50), 33),
+        new Vec2(50, 50), 1e-9, "the pivot itself does not move");
+});
+
+Check("selection transform accumulates: four 5-degree steps equal one 20-degree step", () =>
+{
+    var p = new Vec2(123, 45);
+    var pivot = new Vec2(60, 80);
+    var stepped = p;
+    for (var i = 0; i < 4; i++)
+        stepped = SelectionTransform.Rotate(stepped, pivot, 5);
+    NearPoint(stepped, SelectionTransform.Rotate(p, pivot, 20), 1e-9,
+        "increment rotation accumulates exactly");
+    Near(SelectionTransform.RotateAzimuth(350 * Math.PI / 180, 20),
+        10 * Math.PI / 180, 1e-9, "azimuth wraps past 360");
+    Near(SelectionTransform.RotateAzimuth(10 * Math.PI / 180, -20),
+        350 * Math.PI / 180, 1e-9, "azimuth wraps below 0");
+});
+
+Check("selection transform scales about the pivot and scales distances", () =>
+{
+    var pivot = new Vec2(10, 10);
+    NearPoint(SelectionTransform.Scale(new Vec2(30, 40), pivot, 2),
+        new Vec2(50, 70), 1e-9, "double about a pivot");
+    NearPoint(SelectionTransform.Scale(new Vec2(30, 40), pivot, 0.5),
+        new Vec2(20, 25), 1e-9, "half about a pivot");
+    var before = Vec2.Distance(new Vec2(30, 40), pivot);
+    var after = Vec2.Distance(SelectionTransform.Scale(new Vec2(30, 40), pivot, 1.1), pivot);
+    Near(after, before * 1.1, 1e-9, "distance from pivot scales by the factor");
+    NearPoint(SelectionTransform.Scale(pivot, pivot, 1.5), pivot, 1e-9,
+        "the pivot itself does not move");
+});
+
 Console.WriteLine($"TESTS: {passed + failed} run, {passed} passed, {failed} failed");
 if (failures.Count > 0)
 {

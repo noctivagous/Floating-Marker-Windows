@@ -3,6 +3,7 @@ using SkiaSharp;
 using SkiaSharp.Views.Maui;
 using FloatingMarkerWindows.Engine;
 #if WINDOWS
+using System.Runtime.InteropServices;
 using Windows.System;
 #endif
 
@@ -67,6 +68,42 @@ namespace FloatingMarkerWindows;
 //     Escape            Leave point editing (selection stays)
 //   Escape (selection, idle)  Clear the selection
 //
+// Mouse steering and the completed selection (sixth pass). FM's
+// model (the user's account, confirmed in the Mac source): the mouse
+// cursor as it moves determines what gets drawn — ActivePenLayer's
+// mouseMoved sets the current point and LineWorkInteractionEntity
+// moves the live stroke's trailing point to it — and key-clicks act
+// at that cursor. Inside the canvas the brush tip IS the cursor
+// (ActivePenLayer renders the tip as the cursor image): here the OS
+// cursor over the canvas is a real custom cursor whose image is the
+// current tip rendered from Marker Settings (CanvasTipCursor),
+// regenerated whenever the tip's appearance changes; the Skia tip
+// outline drawn at the document cursor covers keyboard steering
+// (when the pointer is elsewhere) and is suppressed while the
+// pointer is over the canvas, where the OS cursor already shows
+// the tip. Mouse clicks follow PaperLayer.mouseDown: click selects
+// (clearing first), Shift+click toggles membership, click on empty
+// clears; dragging a selected object moves the whole selection (one
+// undo step, FM's "Drag/Cart Objects"). FM's rectangle select is
+// key-driven — C begins/ends it, the mouse steers the rectangle, and
+// the selection live-updates from the rectangle
+// (makeSelectedDrawablesFromRect) — and a mouse drag on empty canvas
+// is this port's conventional equivalent of the same rectangle.
+// Rotate/scale keys (FM's azimuth and stroke-scale keys, from
+// InputInteractionManager): ' clockwise / ; counterclockwise and
+// ] increment / [ decrement, with Shift = the upper tier and
+// Alt = the lower tier. With a selection (idle) they transform the
+// selection about the selection anchor (rotate ' +5/+15/+1 degrees,
+// scale x1.1/x1.5/x1.05 and x0.9/x0.5/x0.97); without one they adjust
+// the tip (' ; turn Marker Settings' azimuth -/+10/45/5 degrees; the
+// plain [ ] keys grow/shrink the brush width by FM's formula, and
+// the upper/lower scale tiers are inert, as in FM). X (FM's "Move
+// Selection Anchor Point", keycode 7) places the purple anchor at
+// the cursor when a selection exists; with none it stays Redo.
+// Control points are NOT shown for a selection by default: Return
+// (Enter) activates point display/editing, as the fifth pass built
+// it; leaving point editing hides them again.
+//
 // Arc by three points (fifth pass): FM's key is 6 ("Arc By Three
 // Points": pressed at three locations — start, through, end;
 // LineWorkInteractionEntity.arcByThreePointsKeyPress). In this port's
@@ -81,7 +118,7 @@ public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
 
-    private readonly record struct KeyStroke(string Identity, bool Control, bool Shift);
+    private readonly record struct KeyStroke(string Identity, bool Control, bool Shift, bool Alt = false);
 
     private sealed record FmKey(string Identity, string Caption);
 
@@ -117,6 +154,33 @@ public partial class DocumentPage : ContentPage
     private int _selLayer = -1;
     private int _selStroke = -1;
     private int _selPoint = -1;
+    // The full selection set (sixth pass: multi-stroke selection).
+    // _selLayer/_selStroke stay the primary selection — the stroke
+    // point editing works on and the one the status names when the
+    // set has a single member. The set always contains the primary
+    // while a selection exists.
+    private readonly HashSet<(int Layer, int Stroke)> _selection = new();
+    // FM's selection anchor point for increment transforms (the
+    // purple anchor, PaperLayer.anchorPointForIncrementTransform):
+    // when set, rotate/scale pivot on it; when null, the pivot is
+    // the selection's centre and the first transform latches it.
+    private SKPoint? _anchor;
+    // Rectangle select (sixth pass): FM's C-key mode and the mouse
+    // drag on empty canvas share this state. _rectA/_rectB are the
+    // rectangle's corners in document coordinates; the selection
+    // live-updates from the rectangle while it is open.
+    private bool _rectActive;
+    private SKPoint _rectA;
+    private SKPoint _rectB;
+    private List<(int Layer, int Stroke)>? _selectionBeforeRect;
+    // Mouse drag state: a press on a stroke arms a drag-move of the
+    // selection; a press on empty canvas arms the rectangle. The
+    // undo snapshot for a drag is pushed on the first real movement,
+    // so a plain click costs no undo step.
+    private enum MouseDrag { None, MoveSelection, Rectangle }
+    private MouseDrag _mouseDrag = MouseDrag.None;
+    private SKPoint _mouseLastDoc;
+    private bool _mouseDragMoved;
     // Tab-cycling memory: the cursor spot and hit-list position of the
     // last Tab selection, so a repeated Tab walks overlapping strokes.
     private SKPoint _tabSpot;
@@ -145,6 +209,7 @@ public partial class DocumentPage : ContentPage
     private double _magnification = 1.0;
     private bool _physicalControlDown;
     private bool _physicalShiftDown;
+    private bool _physicalAltDown;
     private bool _onScreenControlLatch;
     private bool _nativeKeyHandlersAttached;
 
@@ -157,6 +222,16 @@ public partial class DocumentPage : ContentPage
     public DocumentPage()
     {
         InitializeComponent();
+        // Mouse steering (sixth pass): the pointer is read off the
+        // window's DesktopChildSiteBridge HWND by a Win32 subclass
+        // (CanvasBridgePointer, installed from AttachNativeKey-
+        // Handlers). The SKCanvasView Touch event, a MAUI
+        // PointerGestureRecognizer, handlers on the canvas view and
+        // routed handlers at the XAML root all failed to deliver
+        // mouse movement on the rig — each tried and verified —
+        // while WindowFromPoint shows the bridge is the window the
+        // pointer is actually over, so its mouse messages are the
+        // reliable channel.
         BuildTitlebarControls();
         BuildInkTray();
         BuildLayers();
@@ -179,6 +254,9 @@ public partial class DocumentPage : ContentPage
                                      File.Exists(a));
             if (argPath is not null)
                 LoadDocumentFromPath(argPath);
+            if (Environment.GetCommandLineArgs()
+                    .Any(a => a == "--pointer-selftest"))
+                _ = RunPointerSelfTest();
         };
         Appearing += (_, _) => AttachNativeKeyHandlers();
         HandlerChanged += (_, _) => AttachNativeKeyHandlers();
@@ -446,6 +524,7 @@ public partial class DocumentPage : ContentPage
                     RefreshMagnificationOptions();
                     OnPropertyChanged(nameof(MagnificationLabelText));
                     InvalidateCanvas();
+                    RegenerateTipCursor();
                     UpdateStatus();
                 }),
             });
@@ -650,9 +729,11 @@ public partial class DocumentPage : ContentPage
         var identity = stroke.Identity;
         _lastKey = stroke.Control && identity != "Control"
             ? $"Ctrl+{identity}"
-            : stroke.Shift && identity.Length == 1
-                ? $"Shift+{identity}"
-                : identity;
+            : stroke.Alt && identity != "Alt"
+                ? $"Alt+{identity}"
+                : stroke.Shift && identity.Length == 1
+                    ? $"Shift+{identity}"
+                    : identity;
 
         if (stroke.Control && identity == "Z")
         {
@@ -664,7 +745,7 @@ public partial class DocumentPage : ContentPage
             _document.Redo();
             ResetEditState();
         }
-        else if (stroke.Control && identity == "D" && SelectedStroke is not null)
+        else if (stroke.Control && identity == "D" && _selection.Count > 0)
         {
             DuplicateSelected();
         }
@@ -684,6 +765,22 @@ public partial class DocumentPage : ContentPage
         {
             _shadingOn = !_shadingOn;
             RefreshChipStates();
+        }
+        else if (!stroke.Control && _rectActive && _livePoints.Count == 0)
+        {
+            // Rectangle select is open (FM's C-key mode): the cursor
+            // steers the rectangle's second corner and the selection
+            // live-updates; C or Enter ends the mode keeping the
+            // selection, Escape cancels back to the selection that
+            // was in force when the mode began. Movement keys move
+            // the cursor (and with it the corner); all other keys
+            // are ignored while the rectangle is open.
+            if (identity == "Escape")
+                CancelRectSelect();
+            else if (identity is ("C" or "Enter"))
+                EndRectSelect();
+            else
+                MoveCursor(identity, carry: false);
         }
         else if (!stroke.Control && _mode == EditMode.Carrying)
         {
@@ -721,6 +818,30 @@ public partial class DocumentPage : ContentPage
         {
             DeleteSelected();
         }
+        else if (!stroke.Control && identity == "C" && _livePoints.Count == 0 &&
+                 _mode is EditMode.Idle or EditMode.Selected)
+        {
+            // FM's Rectangle Select key. C is also the facing-B bow
+            // deposit while drawing; with no live stroke it begins
+            // the rectangle instead (FM's own tables claim the key
+            // both ways — the port resolves it by state).
+            BeginRectSelect();
+        }
+        else if (!stroke.Control && identity == "X" && _livePoints.Count == 0 &&
+                 _mode == EditMode.Selected && _selection.Count > 0)
+        {
+            // FM's Move Selection Anchor Point (keycode 7): the
+            // anchor the rotate/scale keys pivot on goes to the
+            // cursor. With no selection, X stays Redo (TryDrawingKey).
+            SetAnchorAtCursor();
+        }
+        else if (!stroke.Control && identity is ("'" or ";" or "[" or "]"))
+        {
+            // FM's azimuth (rotate) and stroke-scale keys: they
+            // transform the selection when there is one, and adjust
+            // the brush tip when there is not.
+            TryTransformKey(identity, stroke);
+        }
         else if (!stroke.Control && TryDrawingKey(identity))
         {
             // Handled by the drawing dispatch (deposit / finish /
@@ -753,8 +874,12 @@ public partial class DocumentPage : ContentPage
     };
 
     // Cursor movement: arrows plus H (left) and J (down); K and L are
-    // FM's drawer keys, not movement keys. While carting, the carried
-    // stroke is translated by the cursor's actual (clamped) delta.
+    // FM's drawer keys, not movement keys. While carting, every
+    // selected stroke is translated by the cursor's actual (clamped)
+    // delta. While the selection rectangle is open, the rectangle's
+    // second corner follows the cursor and the selection live-updates
+    // (FM's makeSelectedDrawablesFromRect on every mouse move; here
+    // the corner is steered by mouse or keys alike).
     private void MoveCursor(string identity, bool carry)
     {
         var (dx, dy) = MovementDelta(identity);
@@ -763,23 +888,44 @@ public partial class DocumentPage : ContentPage
         _cursor = new SKPoint(
             (float)Math.Clamp(_cursor.X + dx, 0, 1200),
             (float)Math.Clamp(_cursor.Y + dy, 0, 900));
-        if (carry && SelectedStroke is { } carried)
+        if (carry && _selection.Count > 0)
         {
             var ddx = _cursor.X - _carryLast.X;
             var ddy = _cursor.Y - _carryLast.Y;
             if (ddx != 0 || ddy != 0)
             {
-                foreach (var p in carried.Points)
-                {
-                    p.X += ddx;
-                    p.Y += ddy;
-                }
-                carried.Invalidate();
+                TranslateSelection(ddx, ddy);
                 _document.NotifyChanged();
             }
             _carryLast = _cursor;
         }
+        if (_rectActive)
+        {
+            _rectB = _cursor;
+            UpdateRectSelection();
+        }
         InvalidateCanvas();
+    }
+
+    // Translate every selected stroke by a delta (carting, mouse
+    // drags). Callers own the undo snapshot and the change refresh.
+    private void TranslateSelection(double dx, double dy)
+    {
+        foreach (var (layer, strokeIndex) in _selection)
+        {
+            if (layer < 0 || layer >= _document.Layers.Count)
+                continue;
+            var strokes = _document.Layers[layer].Strokes;
+            if (strokeIndex < 0 || strokeIndex >= strokes.Count)
+                continue;
+            var stroke = strokes[strokeIndex];
+            foreach (var p in stroke.Points)
+            {
+                p.X += dx;
+                p.Y += dy;
+            }
+            stroke.Invalidate();
+        }
     }
 
     // ---------- selection & editing (fifth pass) ----------
@@ -796,9 +942,57 @@ public partial class DocumentPage : ContentPage
         _selLayer = -1;
         _selStroke = -1;
         _selPoint = -1;
+        _selection.Clear();
+        _anchor = null;
+        _rectActive = false;
+        _selectionBeforeRect = null;
+        _mouseDrag = MouseDrag.None;
         _editUndoTag = null;
         InvalidateCanvas();
     }
+
+    // Make a set of strokes the selection. The primary (the member
+    // point editing and the status name) is the last listed, or the
+    // given primary. A fresh selection drops the transform anchor:
+    // FM's anchor belongs to the selection it was placed for.
+    private void SetSelection(List<(int Layer, int Stroke)> members,
+        (int Layer, int Stroke)? primary = null)
+    {
+        _selection.Clear();
+        foreach (var member in members)
+            _selection.Add(member);
+        _anchor = null;
+        _editUndoTag = null;
+        if (_selection.Count == 0)
+        {
+            _selLayer = -1;
+            _selStroke = -1;
+            _selPoint = -1;
+            if (_mode is EditMode.Selected or EditMode.PointEditing)
+                _mode = EditMode.Idle;
+            return;
+        }
+        var p = primary ?? members[^1];
+        _selLayer = p.Layer;
+        _selStroke = p.Stroke;
+        _selPoint = -1;
+        if (_mode is EditMode.Idle)
+            _mode = EditMode.Selected;
+    }
+
+    // The selected strokes in document order (layer, then stroke
+    // index) — the order file diffs and set operations walk.
+    private List<(int Layer, int Stroke)> SelectionInOrder() =>
+        _selection
+            .OrderBy(m => m.Layer)
+            .ThenBy(m => m.Stroke)
+            .ToList();
+
+    private DocStroke? StrokeAt(int layer, int strokeIndex) =>
+        layer >= 0 && layer < _document.Layers.Count &&
+        strokeIndex >= 0 && strokeIndex < _document.Layers[layer].Strokes.Count
+            ? _document.Layers[layer].Strokes[strokeIndex]
+            : null;
 
     private void ClearSelection() => ResetEditState();
 
@@ -856,11 +1050,8 @@ public partial class DocumentPage : ContentPage
         _tabSpot = _cursor;
         _tabIndex = idx;
         var hit = hits[idx];
-        _selLayer = hit.Layer;
-        _selStroke = hit.Stroke;
-        _selPoint = -1;
+        SetSelection(new List<(int, int)> { (hit.Layer, hit.Stroke) });
         _mode = EditMode.Selected;
-        _editUndoTag = null;
         InvalidateCanvas();
     }
 
@@ -881,6 +1072,28 @@ public partial class DocumentPage : ContentPage
         }
         var spine = stroke.SpineSamples();
         var best = double.MaxValue;
+        // The authored points are part of the hit shape: a B-spline
+        // spine approximates its control points rather than passing
+        // through them, so a click (or Tab) exactly on a deposited
+        // point can sit further from the spine than the reach. The
+        // polyline through the authored points is the shape the
+        // user deposited; test it alongside the rendered spine.
+        for (var i = 0; i + 1 < stroke.Points.Count; i++)
+        {
+            var a = stroke.Points[i];
+            var b = stroke.Points[i + 1];
+            var abx = b.X - a.X;
+            var aby = b.Y - a.Y;
+            var len2 = abx * abx + aby * aby;
+            var t = len2 > 1e-12
+                ? Math.Clamp(((point.X - a.X) * abx + (point.Y - a.Y) * aby) / len2, 0, 1)
+                : 0;
+            var px = a.X + abx * t;
+            var py = a.Y + aby * t;
+            var d = Math.Sqrt(Math.Pow(point.X - px, 2) + Math.Pow(point.Y - py, 2));
+            if (d < best)
+                best = d;
+        }
         for (var i = 0; i + 1 < spine.Count; i++)
         {
             var a = spine[i];
@@ -908,7 +1121,7 @@ public partial class DocumentPage : ContentPage
     // undo step, pushed here at the start.
     private void StartCarry()
     {
-        if (SelectedStroke is null)
+        if (_selection.Count == 0)
             return;
         _document.PushUndoSnapshot();
         _editUndoTag = null;
@@ -927,30 +1140,54 @@ public partial class DocumentPage : ContentPage
 
     private void DeleteSelected()
     {
-        if (SelectedStroke is null)
+        if (_selection.Count == 0)
             return;
         _document.PushUndoSnapshot();
-        _document.RemoveStrokeAt(_selLayer, _selStroke);
+        // Remove highest indices first so lower ones stay valid.
+        foreach (var (layer, strokeIndex) in _selection
+                     .OrderByDescending(m => m.Layer)
+                     .ThenByDescending(m => m.Stroke))
+            _document.RemoveStrokeAt(layer, strokeIndex);
         ResetEditState();
     }
 
     private void DuplicateSelected()
     {
-        var source = SelectedStroke;
-        if (source is null)
+        if (_selection.Count == 0)
             return;
         _document.PushUndoSnapshot();
-        var copy = source.Clone();
-        foreach (var p in copy.Points)
+        // Insert copies highest-index first (each copy lands right
+        // after its source). Insertions shift the indices of copies
+        // already placed in the same layer, so the copies are tracked
+        // by reference and re-located once all insertions are done.
+        var placed = new List<(int Layer, DocStroke Copy)>();
+        foreach (var (layer, strokeIndex) in _selection
+                     .OrderByDescending(m => m.Layer)
+                     .ThenByDescending(m => m.Stroke))
         {
-            p.X += 20;
-            p.Y += 20;
+            var source = StrokeAt(layer, strokeIndex);
+            if (source is null)
+                continue;
+            var copy = source.Clone();
+            foreach (var p in copy.Points)
+            {
+                p.X += 20;
+                p.Y += 20;
+            }
+            _document.InsertStrokeAt(layer, strokeIndex + 1, copy);
+            placed.Add((layer, copy));
         }
-        _document.InsertStrokeAt(_selLayer, _selStroke + 1, copy);
-        _selStroke += 1;
+        if (placed.Count == 0)
+            return;
+        var copies = new List<(int Layer, int Stroke)>();
+        foreach (var (layer, copy) in placed)
+        {
+            var index = _document.Layers[layer].Strokes.IndexOf(copy);
+            if (index >= 0)
+                copies.Add((layer, index));
+        }
+        SetSelection(copies);
         _mode = EditMode.Selected;
-        _selPoint = -1;
-        _editUndoTag = null;
         InvalidateCanvas();
     }
 
@@ -1136,6 +1373,888 @@ public partial class DocumentPage : ContentPage
         _selPoint = insertAt;
         _document.NotifyChanged();
         InvalidateCanvas();
+    }
+
+    // ---------- rotate / scale keys, anchor, rectangle (sixth pass) ----------
+
+    private enum TransformTier { Medium, Upper, Lower }
+
+    // FM's azimuth (rotate) and stroke-scale keys
+    // (InputInteractionManager.swift:567-741; keycodes from
+    // keyboardMappingsDescriptions.plist: ' = 39, ; = 41, ] = 30,
+    // [ = 33; Shift is the upper tier, Alt — FM's Option — the
+    // lower). With a selection the keys transform the selection;
+    // without one they adjust the brush tip. While point editing the
+    // keys do not reach here (the point-editing dispatch owns them).
+    private void TryTransformKey(string identity, KeyStroke stroke)
+    {
+        var tier = stroke.Shift ? TransformTier.Upper
+            : stroke.Alt ? TransformTier.Lower
+            : TransformTier.Medium;
+        var hasSelection = _selection.Count > 0 &&
+            _mode is EditMode.Selected or EditMode.Carrying;
+        switch (identity)
+        {
+            case "'": RotateStep(clockwise: true, tier, hasSelection); break;
+            case ";": RotateStep(clockwise: false, tier, hasSelection); break;
+            case "]": ScaleStep(increment: true, tier, hasSelection); break;
+            case "[": ScaleStep(increment: false, tier, hasSelection); break;
+        }
+        InvalidateCanvas();
+    }
+
+    private void RotateStep(bool clockwise, TransformTier tier, bool hasSelection)
+    {
+        if (hasSelection)
+        {
+            // FM: rotateSelectedDrawablesBy(+5 / +15 / +1) for the
+            // clockwise key, negative for counterclockwise.
+            var degrees = tier switch
+            {
+                TransformTier.Upper => 15.0,
+                TransformTier.Lower => 1.0,
+                _ => 5.0,
+            };
+            ApplySelectionTransform(clockwise ? degrees : -degrees, null);
+            return;
+        }
+        // No selection: the tip's azimuth turns. FM's code adds +10
+        // for the counterclockwise key and -10 for clockwise (upper
+        // 45, lower 5) to azimuthDegrees.
+        var ms = MarkerSettings.Current;
+        var delta = tier switch
+        {
+            TransformTier.Upper => 45.0,
+            TransformTier.Lower => 5.0,
+            _ => 10.0,
+        };
+        ms.AzimuthDegrees += clockwise ? -delta : delta;
+        // FM's updateAzimuth also turns the live stroke's last point.
+        if (_livePoints.Count > 0)
+        {
+            _livePoints[^1].AzimuthRad = ms.AzimuthDegrees * Math.PI / 180.0;
+            _liveStrokeCache = null;
+        }
+    }
+
+    private void ScaleStep(bool increment, TransformTier tier, bool hasSelection)
+    {
+        if (hasSelection)
+        {
+            // FM: scaleSelectedDrawablesBy(1.1 / 1.5 / 1.05) and
+            // (0.9 / 0.5 / 0.97) for increment / decrement tiers.
+            var factor = (increment, tier) switch
+            {
+                (true, TransformTier.Upper) => 1.5,
+                (true, TransformTier.Lower) => 1.05,
+                (true, _) => 1.1,
+                (false, TransformTier.Upper) => 0.5,
+                (false, TransformTier.Lower) => 0.97,
+                (false, _) => 0.9,
+            };
+            ApplySelectionTransform(null, factor);
+            return;
+        }
+        if (tier != TransformTier.Medium)
+            return; // FM: the upper/lower scale tiers are inert
+                    // without a selection.
+        // No selection: the plain scale keys resize the brush tip
+        // itself — FM grows the width by 1 + 20% of itself and
+        // shrinks it by 1 + 15%.
+        var ms = MarkerSettings.Current;
+        var w = ms.BrushWidth;
+        ms.BrushWidth = increment ? w + (1 + w * 0.20) : w - (1 + w * 0.15);
+        if (_livePoints.Count > 0)
+            _liveStrokeCache = null;
+    }
+
+    // The pivot for an increment transform: the anchor when one is
+    // placed; otherwise a single stroke pivots on its centroid and a
+    // multi-stroke selection on its bounds centre (FM's
+    // rotateSelectedDrawablesBy). After a transform the pivot
+    // latches as the anchor, as FM latches
+    // anchorPointForIncrementTransform.
+    private SKPoint SelectionPivot()
+    {
+        if (_anchor is { } anchor)
+            return anchor;
+        var members = SelectionInOrder()
+            .Select(m => StrokeAt(m.Layer, m.Stroke))
+            .Where(s => s is not null && s.Points.Count > 0)
+            .Cast<DocStroke>()
+            .ToList();
+        if (members.Count == 0)
+            return _cursor;
+        if (members.Count == 1)
+        {
+            var pts = members[0].Points;
+            return new SKPoint(
+                (float)pts.Average(p => p.X), (float)pts.Average(p => p.Y));
+        }
+        var bounds = PointsBounds(members[0]);
+        foreach (var member in members.Skip(1))
+            bounds = SKRect.Union(bounds, PointsBounds(member));
+        return new SKPoint(bounds.MidX, bounds.MidY);
+    }
+
+    private void ApplySelectionTransform(double? rotateDegrees, double? scaleFactor)
+    {
+        if (_selection.Count == 0)
+            return;
+        var pivot = SelectionPivot();
+        // One undo step per contiguous run of transform keys.
+        var tag = "transform:" + string.Join(",",
+            SelectionInOrder().Select(m => $"{m.Layer}:{m.Stroke}"));
+        PushEditUndo(tag);
+        var pivotVec = new Vec2(pivot.X, pivot.Y);
+        foreach (var (layer, strokeIndex) in _selection)
+        {
+            var s = StrokeAt(layer, strokeIndex);
+            if (s is null)
+                continue;
+            foreach (var p in s.Points)
+            {
+                var v = new Vec2(p.X, p.Y);
+                if (rotateDegrees is { } degrees)
+                    v = SelectionTransform.Rotate(v, pivotVec, degrees);
+                if (scaleFactor is { } factor)
+                {
+                    v = SelectionTransform.Scale(v, pivotVec, factor);
+                    // A scaled stroke's tips scale with it (FM's
+                    // drawable scale transforms the whole shape).
+                    p.BrushWidth *= factor;
+                    p.BrushHeight *= factor;
+                }
+                p.X = v.X;
+                p.Y = v.Y;
+                if (rotateDegrees is { } turned)
+                    p.AzimuthRad = SelectionTransform.RotateAzimuth(p.AzimuthRad, turned);
+            }
+            s.Invalidate();
+        }
+        _anchor ??= pivot;
+        _document.NotifyChanged();
+    }
+
+    // FM's Move Selection Anchor Point key (X, keycode 7): the
+    // purple anchor goes where the cursor is.
+    private void SetAnchorAtCursor()
+    {
+        _anchor = _cursor;
+        _lastSetting = $"Anchor {_cursor.X:0}, {_cursor.Y:0}";
+        InvalidateCanvas();
+    }
+
+    private static SKRect PointsBounds(DocStroke stroke)
+    {
+        var minX = stroke.Points.Min(p => p.X);
+        var maxX = stroke.Points.Max(p => p.X);
+        var minY = stroke.Points.Min(p => p.Y);
+        var maxY = stroke.Points.Max(p => p.Y);
+        var pad = stroke.Points.Max(p => Math.Max(p.BrushWidth, p.BrushHeight)) / 2;
+        return new SKRect(
+            (float)(minX - pad), (float)(minY - pad),
+            (float)(maxX + pad), (float)(maxY + pad));
+    }
+
+    // ---------- rectangle select (sixth pass) ----------
+
+    private void BeginRectSelect()
+    {
+        _selectionBeforeRect = SelectionInOrder();
+        _rectA = _cursor;
+        _rectB = _cursor;
+        _rectActive = true;
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    private void EndRectSelect()
+    {
+        _rectActive = false;
+        _selectionBeforeRect = null;
+        if (_mouseDrag == MouseDrag.Rectangle)
+            _mouseDrag = MouseDrag.None;
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    private void CancelRectSelect()
+    {
+        _rectActive = false;
+        if (_mouseDrag == MouseDrag.Rectangle)
+            _mouseDrag = MouseDrag.None;
+        if (_selectionBeforeRect is not null)
+        {
+            var restore = _selectionBeforeRect;
+            _selectionBeforeRect = null;
+            SetSelection(restore);
+            if (_selection.Count > 0)
+                _mode = EditMode.Selected;
+        }
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    private static SKRect NormalizedRect(SKPoint a, SKPoint b) => new(
+        Math.Min(a.X, b.X), Math.Min(a.Y, b.Y),
+        Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
+
+    // FM's makeSelectedDrawablesFromRect (PaperLayer.swift:4125):
+    // the selection becomes every drawable whose bounds intersect
+    // the rectangle. FM runs it on the current layer; the port's
+    // selection already spans visible layers (as its Tab does), so
+    // the rectangle does too.
+    private void UpdateRectSelection()
+    {
+        var rect = NormalizedRect(_rectA, _rectB);
+        var hits = new List<(int Layer, int Stroke)>();
+        for (var li = 0; li < _document.Layers.Count; li++)
+        {
+            var layer = _document.Layers[li];
+            if (layer.IsHidden)
+                continue;
+            for (var si = 0; si < layer.Strokes.Count; si++)
+            {
+                var s = layer.Strokes[si];
+                if (s.Points.Count == 0)
+                    continue;
+                if (PointsBounds(s).IntersectsWith(rect))
+                    hits.Add((li, si));
+            }
+        }
+        SetSelection(hits);
+        if (hits.Count > 0)
+            _mode = EditMode.Selected;
+        UpdateStatus();
+    }
+
+    // ---------- mouse steering (sixth pass) ----------
+
+    // The topmost stroke under a document point, using the same
+    // reach rule as Tab selection — or null.
+    private (int Layer, int Stroke)? HitTestStroke(SKPoint point)
+    {
+        for (var li = _document.Layers.Count - 1; li >= 0; li--)
+        {
+            var layer = _document.Layers[li];
+            if (layer.IsHidden)
+                continue;
+            for (var si = layer.Strokes.Count - 1; si >= 0; si--)
+            {
+                var s = layer.Strokes[si];
+                if (s.Points.Count == 0)
+                    continue;
+                var reach = Math.Max(12,
+                    s.Points.Max(p => Math.Max(p.BrushWidth, p.BrushHeight)) * 0.75);
+                if (DistanceToStroke(s, point) <= reach)
+                    return (li, si);
+            }
+        }
+        return null;
+    }
+
+    // The pointer position arrives in DIPs relative to the canvas;
+    // the document point scales to surface pixels, divides out the
+    // magnification and clamps to the document, exactly as the
+    // keyboard cursor does.
+    private SKPoint DocPointFromDip(double dipX, double dipY)
+    {
+        var scale = 1.0;
+#if WINDOWS
+        try
+        {
+            if (PaperCanvas.Handler?.PlatformView is Microsoft.UI.Xaml.FrameworkElement native)
+                scale = native.XamlRoot?.RasterizationScale ?? 1.0;
+        }
+        catch
+        {
+            scale = 1.0;
+        }
+#endif
+        return new SKPoint(
+            (float)Math.Clamp(dipX * scale / _magnification, 0, 1200),
+            (float)Math.Clamp(dipY * scale / _magnification, 0, 900));
+    }
+
+#if WINDOWS
+    private CanvasBridgePointer? _bridgePointer;
+
+    // The bridge pointer needs the window's bridge HWND, which may
+    // not exist on the first attach attempt; retry on every call
+    // until it installs.
+    private void TryInstallBridgePointer()
+    {
+        if (_bridgePointer is not null)
+            return;
+        try
+        {
+            if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window nativeWindow)
+            {
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(nativeWindow);
+                _bridgePointer = CanvasBridgePointer.Install(hwnd);
+                if (_bridgePointer is not null)
+                {
+                    _bridgePointer.Moved = OnBridgeMoved;
+                    _bridgePointer.Pressed = OnBridgePressed;
+                    _bridgePointer.Released = () => OnCanvasRelease();
+                    _bridgePointer.Left = OnBridgeLeft;
+                }
+            }
+        }
+        catch
+        {
+            // Pointer steering must never take the page down; the
+            // keyboard path remains fully functional without it.
+        }
+    }
+
+    // Convert bridge-client physical pixels to a document point.
+    // False when the point is outside the canvas or inside one of
+    // the drawer overlays (the drawers float over the canvas'
+    // edges, and their hits belong to them, not the paper).
+    private bool BridgeDocPoint(int px, int py, out SKPoint doc)
+    {
+        doc = default;
+        if (_bridgePointer is null)
+            return false;
+        var dip = CanvasDipRect();
+        if (dip is null)
+            return false;
+        var (canvasX, canvasY, canvasW, canvasH, scale) = dip.Value;
+        // CanvasDipRect's origin comes from TransformToVisual(null):
+        // coordinates relative to the XAML root, whose origin IS
+        // the bridge's client top-left. The bridge px are therefore
+        // already in the same frame — no window-frame offset is
+        // added (an earlier version added it and every doc point
+        // landed 8 px right of the pointer; the file diffs caught
+        // it).
+        var winX = px / scale;
+        var winY = py / scale;
+        foreach (var drawer in new VisualElement[]
+                 { InkTrayDrawer, LayersDrawer, KeyboardDrawer, MagnificationMenu })
+        {
+            // A closed drawer is not hit territory. Its native
+            // element can keep a stale full-size rect after the
+            // close animation (the Keyboard Panel's 196 px band at
+            // the canvas' bottom did exactly that, deadening real
+            // canvas points for the mouse until this check).
+            if (!drawer.IsVisible)
+                continue;
+            if (drawer.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native ||
+                native.XamlRoot is null)
+                continue;
+            var origin = native.TransformToVisual(null)
+                .TransformPoint(new Windows.Foundation.Point(0, 0));
+            if (winX >= origin.X && winX <= origin.X + native.ActualWidth &&
+                winY >= origin.Y && winY <= origin.Y + native.ActualHeight)
+                return false;
+        }
+        var relX = winX - canvasX;
+        var relY = winY - canvasY;
+        if (relX < 0 || relY < 0 || relX > canvasW || relY > canvasH)
+            return false;
+        doc = DocPointFromDip(relX, relY);
+        return true;
+    }
+
+    private void OnBridgeMoved(int px, int py, bool leftDown)
+    {
+        if (!BridgeDocPoint(px, py, out var doc))
+        {
+            if (_pointerOverCanvas)
+            {
+                _pointerOverCanvas = false;
+                InvalidateCanvas();
+            }
+            return;
+        }
+        _pointerOverCanvas = true;
+        OnCanvasMove(doc, leftDown);
+    }
+
+    private void OnBridgePressed(int px, int py)
+    {
+        if (!BridgeDocPoint(px, py, out var doc))
+            return;
+        _pointerOverCanvas = true;
+        OnCanvasPress(doc);
+    }
+
+    private void OnBridgeLeft()
+    {
+        // Leaving the bridge clears the hover state only. A drag in
+        // progress is NOT ended here: the bridge holds mouse capture
+        // from button-down, so the button-up still arrives and ends
+        // the drag there (FM completes drags on mouseUp).
+        if (_pointerOverCanvas)
+        {
+            _pointerOverCanvas = false;
+            InvalidateCanvas();
+        }
+    }
+#endif
+
+#if WINDOWS
+    // ---------- pointer self-test (diagnostic) ----------
+    // External synthetic mouse input from the test harness'
+    // scheduled-task context never reaches this WinUI island —
+    // measured on the rig: the same SendInput drives Notepad
+    // instantly, this app processes none of it within 240 s, and
+    // physical mouse input works throughout. Launched with
+    // --pointer-selftest, the app therefore injects the mouse
+    // scenario from its OWN process: genuine SendInput /
+    // keybd_event input through the OS input stream, which the
+    // window receives as real WM_MOUSEMOVE / WM_LBUTTONDOWN /
+    // key messages. Stages are logged (source=SelfTest) to the
+    // diagnostic log and the scenario's saves land in %TEMP% for
+    // the harness to diff.
+    private static void SelfTestLog(string message)
+    {
+        try
+        {
+            var path = Path.Combine(Path.GetTempPath(),
+                "FloatingMarkerWindows-keylog.txt");
+            File.AppendAllText(path,
+                $"{DateTimeOffset.Now:O} source=SelfTest {message}\n");
+        }
+        catch
+        {
+            // Diagnostic only.
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true, EntryPoint = "SendInput")]
+    private static extern uint StSendInput(uint n, StInput[] inputs, int size);
+
+    [DllImport("user32.dll", EntryPoint = "GetSystemMetrics")]
+    private static extern int StGetSystemMetrics(int index);
+
+    [DllImport("user32.dll", EntryPoint = "keybd_event")]
+    private static extern void StKeybdEvent(byte vk, byte scan, uint flags, UIntPtr extra);
+
+    [DllImport("user32.dll", EntryPoint = "ClientToScreen")]
+    private static extern bool StClientToScreen(IntPtr hwnd, ref StPoint point);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StPoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StInput
+    {
+        public uint Type;
+        public StMouseInput Mouse;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StMouseInput
+    {
+        public int Dx;
+        public int Dy;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public UIntPtr ExtraInfo;
+    }
+
+    private static Windows.UI.Input.Preview.Injection.InputInjector? _injector;
+    private static bool _injectorTried;
+
+    // Mouse injection goes through WinRT's InputInjector, the
+    // supported injection channel for this input stack: SendInput
+    // moves the cursor position on this rig but generates no mouse
+    // messages for a WinUI island (measured from both the harness
+    // and this process), while the injector's input is delivered
+    // as pointer input. SendInput remains as the fallback if the
+    // injector cannot be created.
+    private static void StSendMouse(int screenX, int screenY, uint flags)
+    {
+        if (!_injectorTried)
+        {
+            _injectorTried = true;
+            try
+            {
+                _injector = Windows.UI.Input.Preview.Injection.InputInjector.TryCreate();
+                SelfTestLog($"InputInjector created: {_injector is not null}");
+            }
+            catch (Exception ex)
+            {
+                SelfTestLog($"InputInjector failed: {ex.GetType().Name}: {ex.Message}");
+                _injector = null;
+            }
+        }
+        var vx = StGetSystemMetrics(76);
+        var vy = StGetSystemMetrics(77);
+        var vw = StGetSystemMetrics(78);
+        var vh = StGetSystemMetrics(79);
+        var normX = (int)((screenX - vx) * 65535.0 / (vw - 1));
+        var normY = (int)((screenY - vy) * 65535.0 / (vh - 1));
+        if (_injector is not null)
+        {
+            var options = Windows.UI.Input.Preview.Injection.InjectedInputMouseOptions.None;
+            if ((flags & 0x0001) != 0)
+                options |= Windows.UI.Input.Preview.Injection.InjectedInputMouseOptions.Move;
+            if ((flags & 0x0002) != 0)
+                options |= Windows.UI.Input.Preview.Injection.InjectedInputMouseOptions.LeftDown;
+            if ((flags & 0x0004) != 0)
+                options |= Windows.UI.Input.Preview.Injection.InjectedInputMouseOptions.LeftUp;
+            options |= Windows.UI.Input.Preview.Injection.InjectedInputMouseOptions.Absolute;
+            var info = new Windows.UI.Input.Preview.Injection.InjectedInputMouseInfo
+            {
+                DeltaX = normX,
+                DeltaY = normY,
+                MouseOptions = options,
+            };
+            _injector.InjectMouseInput(new[]
+            {
+                info,
+            });
+            return;
+        }
+        var inputs = new[]
+        {
+            new StInput
+            {
+                Type = 0,
+                Mouse = new StMouseInput
+                {
+                    Dx = normX,
+                    Dy = normY,
+                    Flags = flags | 0x8000 | 0x4000, // ABSOLUTE | VIRTUALDESK
+                },
+            },
+        };
+        StSendInput(1, inputs, Marshal.SizeOf<StInput>());
+    }
+
+    private (int X, int Y)? CanvasScreenOriginPx()
+    {
+        var dip = CanvasDipRect();
+        if (dip is null || _bridgePointer?.BridgeHwnd is not { } bridge ||
+            bridge == IntPtr.Zero)
+            return null;
+        var point = new StPoint
+        {
+            X = (int)Math.Round(dip.Value.X * dip.Value.Scale),
+            Y = (int)Math.Round(dip.Value.Y * dip.Value.Scale),
+        };
+        return StClientToScreen(bridge, ref point) ? (point.X, point.Y) : null;
+    }
+
+    private async Task RunPointerSelfTest()
+    {
+        const byte vkA = 0x41, vkD = 0x44, vkF = 0x46, vkG = 0x47, vk6 = 0x36;
+        const byte vkEnter = 0x0D, vkEsc = 0x1B;
+        const byte vkSemi = 0xBA, vkLBracket = 0xDB, vkRBracket = 0xDD, vkQuote = 0xDE;
+        const byte vkShift = 0x10, vkAlt = 0x12;
+        try
+        {
+            // The harness needs time to find the window and position
+            // it before the first injected move is measured against
+            // the canvas' screen origin.
+            await Task.Delay(12000);
+            TryInstallBridgePointer();
+            if (CanvasScreenOriginPx() is not { } origin)
+            {
+                SelfTestLog("ABORT: no canvas screen origin (bridge missing)");
+                return;
+            }
+            var (ox, oy) = origin;
+            SelfTestLog($"begin origin={ox},{oy} status={StatusLabel.Text}");
+
+            (int X, int Y) ScreenFor(double docX, double docY) =>
+                (ox + (int)Math.Round(docX * _magnification),
+                 oy + (int)Math.Round(docY * _magnification));
+            var cur = ScreenFor(300, 220);
+
+            async Task MoveDoc(double docX, double docY, int steps = 8)
+            {
+                var target = ScreenFor(docX, docY);
+                for (var i = 1; i <= steps; i++)
+                {
+                    var x = cur.X + (target.X - cur.X) * i / steps;
+                    var y = cur.Y + (target.Y - cur.Y) * i / steps;
+                    StSendMouse(x, y, 0x0001); // MOVE
+                    await Task.Delay(55);
+                }
+                cur = target;
+                await Task.Delay(220);
+            }
+            async Task Key(byte vk, byte modifier = 0)
+            {
+                if (modifier != 0)
+                {
+                    StKeybdEvent(modifier, 0, 0, UIntPtr.Zero);
+                    await Task.Delay(80);
+                }
+                StKeybdEvent(vk, 0, 0, UIntPtr.Zero);
+                await Task.Delay(90);
+                StKeybdEvent(vk, 0, 0x0002, UIntPtr.Zero);
+                if (modifier != 0)
+                {
+                    await Task.Delay(60);
+                    StKeybdEvent(modifier, 0, 0x0002, UIntPtr.Zero);
+                }
+                await Task.Delay(300);
+            }
+            async Task Click()
+            {
+                StSendMouse(cur.X, cur.Y, 0x0002); // LEFTDOWN
+                await Task.Delay(160);
+                StSendMouse(cur.X, cur.Y, 0x0004); // LEFTUP
+                await Task.Delay(500);
+            }
+            void Save(string name)
+            {
+                var path = Path.Combine(Path.GetTempPath(), name);
+                FmkrFile.Save(_document, path,
+                    DrawingSettings.Current.DocumentBackground);
+                SelfTestLog($"saved {name} status={StatusLabel.Text}");
+            }
+            async Task Deposit(double docX, double docY, byte vk)
+            {
+                await MoveDoc(docX, docY);
+                await Key(vk);
+            }
+
+            // Tip keys with no selection (azimuth/scale on the tip).
+            for (var i = 0; i < 4; i++)
+                await Key(vkRBracket);
+            SelfTestLog($"after ]x4 status={StatusLabel.Text}");
+            await Key(vkQuote);
+            SelfTestLog($"after ' status={StatusLabel.Text}");
+            await MoveDoc(500, 150);
+            SelfTestLog($"stage: tipset status={StatusLabel.Text}");
+            await Task.Delay(9000); // harness captures the live cursor
+            await Key(vkSemi);
+            SelfTestLog($"after ; status={StatusLabel.Text}");
+
+            // Two strokes drawn by mouse steering + key deposits.
+            await Deposit(200, 180, vkF);
+            await Deposit(320, 180, vkF);
+            await Deposit(320, 260, vkG);
+            await Deposit(240, 260, vkD);
+            await Key(vkA);
+            SelfTestLog($"after stroke 1 status={StatusLabel.Text}");
+            await Deposit(450, 180, vkF);
+            await Deposit(560, 240, vkF);
+            await Deposit(470, 300, vkG);
+            await Key(vkA);
+            SelfTestLog($"stage: drawn status={StatusLabel.Text}");
+            await Task.Delay(9000); // harness screenshot
+
+            // Click-select, then Return shows the control points.
+            await MoveDoc(320, 180);
+            await Click();
+            SelfTestLog($"after click-select status={StatusLabel.Text}");
+            await Key(vkEnter);
+            SelfTestLog($"stage: points status={StatusLabel.Text}");
+            await Task.Delay(9000); // harness screenshot
+            await Key(vkEsc);
+            await Key(vkEsc);
+            SelfTestLog($"after escapes status={StatusLabel.Text}");
+
+            // Rectangle-select drag across both strokes.
+            await MoveDoc(150, 130);
+            StSendMouse(cur.X, cur.Y, 0x0002);
+            await Task.Delay(200);
+            var dragSteps = 12;
+            var dragFrom = cur;
+            var dragTo = ScreenFor(620, 340);
+            for (var i = 1; i <= dragSteps; i++)
+            {
+                var x = dragFrom.X + (dragTo.X - dragFrom.X) * i / dragSteps;
+                var y = dragFrom.Y + (dragTo.Y - dragFrom.Y) * i / dragSteps;
+                StSendMouse(x, y, 0x0001);
+                await Task.Delay(70);
+            }
+            cur = dragTo;
+            await Task.Delay(300);
+            StSendMouse(cur.X, cur.Y, 0x0004);
+            await Task.Delay(600);
+            SelfTestLog($"stage: selection status={StatusLabel.Text}");
+            await Task.Delay(9000); // harness screenshot
+
+            // Transforms, proven by file diffs in the harness.
+            Save("fm-selftest-1.fmkr");
+            await Key(vkQuote);            // rotate +5
+            Save("fm-selftest-2.fmkr");
+            await Key(vkRBracket);         // scale x1.1
+            Save("fm-selftest-3.fmkr");
+            await Key(vkQuote, vkShift);   // rotate +15 (upper tier)
+            Save("fm-selftest-4.fmkr");
+
+            // Tip keys again (no selection), incl. the Alt tier.
+            await Key(vkEsc);
+            await Key(vkQuote);
+            SelfTestLog($"tip ' status={StatusLabel.Text}");
+            await Key(vkSemi);
+            SelfTestLog($"tip ; status={StatusLabel.Text}");
+            await Key(vkSemi, vkAlt);
+            SelfTestLog($"tip Alt+; status={StatusLabel.Text}");
+            await Key(vkRBracket);
+            SelfTestLog($"tip ] status={StatusLabel.Text}");
+
+            // Arc by three points, mouse-steered.
+            await Deposit(150, 360, vk6);
+            await Deposit(230, 320, vk6);
+            await Deposit(310, 360, vk6);
+            await Key(vkA);
+            SelfTestLog($"after arc status={StatusLabel.Text}");
+            Save("fm-selftest-arc.fmkr");
+            SelfTestLog("done");
+        }
+        catch (Exception ex)
+        {
+            SelfTestLog($"EXCEPTION {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+#endif
+
+    private void OnCanvasPress(SKPoint doc)
+    {
+        _cursor = doc;
+        _mouseLastDoc = doc;
+        _mouseDragMoved = false;
+        _mouseDrag = MouseDrag.None;
+        // A press concludes a rectangle left open by the C key.
+        if (_rectActive)
+            EndRectSelect();
+        if (_livePoints.Count > 0)
+        {
+            // While drawing, FM's mouseDown goes nowhere: the keys
+            // deposit and the mouse only steers.
+            InvalidateCanvas();
+            UpdateStatus();
+            return;
+        }
+        if (_mode == EditMode.Carrying)
+        {
+            // FM: a mouseDown while carting sets the cart down.
+            EndCarry();
+            UpdateStatus();
+            return;
+        }
+        if (_mode == EditMode.PointEditing)
+        {
+            // Point editing is keyboard work; a press leaves it (the
+            // selection stays) and is otherwise inert.
+            ExitPointEditing();
+            UpdateStatus();
+            return;
+        }
+        var hit = HitTestStroke(doc);
+        if (_physicalShiftDown)
+        {
+            // Shift+click toggles membership (PaperLayer.mouseDown);
+            // Tab fabricates exactly this gesture in FM. No drag
+            // follows a toggle.
+            if (hit is { } toggled)
+            {
+                var members = SelectionInOrder();
+                if (_selection.Contains(toggled))
+                    members.Remove(toggled);
+                else
+                    members.Add(toggled);
+                SetSelection(members,
+                    members.Contains(toggled) ? toggled : null);
+                if (_selection.Count > 0)
+                    _mode = EditMode.Selected;
+            }
+            InvalidateCanvas();
+            UpdateStatus();
+            return;
+        }
+        if (hit is { } hitStroke)
+        {
+            // Plain click: an unselected stroke becomes the
+            // selection; a selected one keeps the set. Either way the
+            // press arms a drag of the whole selection (FM drags the
+            // selected objects from mouseDown).
+            if (!_selection.Contains(hitStroke))
+                SetSelection(new List<(int, int)> { hitStroke });
+            _mode = EditMode.Selected;
+            _mouseDrag = MouseDrag.MoveSelection;
+        }
+        else
+        {
+            // Empty canvas: arm the rectangle. The selection is not
+            // cleared yet — a press released without a drag clears
+            // it (FM clears on mouseDown; deferring the clear to the
+            // release is what lets one press become a rectangle).
+            _selectionBeforeRect = SelectionInOrder();
+            _rectA = doc;
+            _rectB = doc;
+            _rectActive = true;
+            _mouseDrag = MouseDrag.Rectangle;
+        }
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    private void OnCanvasMove(SKPoint doc, bool inContact)
+    {
+        // Steering: the cursor is wherever the mouse last was (the
+        // keyboard moves the same cursor; last-moved input wins).
+        _cursor = doc;
+        if (_mouseDrag == MouseDrag.MoveSelection && inContact)
+        {
+            var dx = doc.X - _mouseLastDoc.X;
+            var dy = doc.Y - _mouseLastDoc.Y;
+            if (dx != 0 || dy != 0)
+            {
+                if (!_mouseDragMoved)
+                {
+                    // One undo step for the whole drag (FM registers
+                    // a single "Drag/Cart Objects" undo at mouseUp).
+                    _document.PushUndoSnapshot();
+                    _editUndoTag = null;
+                    _mouseDragMoved = true;
+                }
+                TranslateSelection(dx, dy);
+                InvalidateCanvas();
+            }
+        }
+        else if (_rectActive)
+        {
+            _rectB = doc;
+            if (Math.Abs(doc.X - _rectA.X) + Math.Abs(doc.Y - _rectA.Y) > 3)
+                _mouseDragMoved = true;
+            UpdateRectSelection();
+        }
+        _mouseLastDoc = doc;
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    private void OnCanvasRelease()
+    {
+        if (_mouseDrag == MouseDrag.MoveSelection)
+        {
+            if (_mouseDragMoved)
+                _document.NotifyChanged();
+        }
+        else if (_mouseDrag == MouseDrag.Rectangle)
+        {
+            if (_mouseDragMoved)
+                EndRectSelect();
+            else
+            {
+                // A plain click on empty canvas clears the selection
+                // (PaperLayer.mouseDown's empty-hit path).
+                _rectActive = false;
+                _selectionBeforeRect = null;
+                ResetEditState();
+            }
+        }
+        _mouseDrag = MouseDrag.None;
+        _mouseDragMoved = false;
+        InvalidateCanvas();
+        UpdateStatus();
     }
 
     // ---------- drawing (fourth pass) ----------
@@ -1545,6 +2664,12 @@ public partial class DocumentPage : ContentPage
                 or nameof(MarkerSettings.AzimuthDegrees)
                 or nameof(MarkerSettings.InkColor))
             {
+                // The live stroke's trailing point carries these
+                // settings; its preview must be rebuilt. The OS
+                // cursor's image is the tip itself, so it is
+                // regenerated too.
+                _liveStrokeCache = null;
+                RegenerateTipCursor();
                 InvalidateCanvas();
             }
             UpdateStatus();
@@ -1577,18 +2702,26 @@ public partial class DocumentPage : ContentPage
     private string SelectionText()
     {
         var stroke = SelectedStroke;
-        if (stroke is null)
+        if (stroke is null || _selection.Count == 0)
             return "none";
-        var text = $"Stroke {_selStroke + 1} · {_document.Layers[_selLayer].Name} · " +
-                   $"{stroke.Points.Count} points";
-        return _mode switch
+        var anchorNote = _anchor is not null ? " · Anchor" : "";
+        if (_mode == EditMode.PointEditing &&
+            _selPoint >= 0 && _selPoint < stroke.Points.Count)
         {
-            EditMode.PointEditing when _selPoint >= 0 && _selPoint < stroke.Points.Count =>
-                $"{text} · Point {_selPoint + 1}/{stroke.Points.Count} " +
-                $"{stroke.Points[_selPoint].TypeString}",
-            EditMode.Carrying => $"{text} · Carrying",
-            _ => text,
-        };
+            return $"Stroke {_selStroke + 1} · {_document.Layers[_selLayer].Name} · " +
+                   $"Point {_selPoint + 1}/{stroke.Points.Count} " +
+                   $"{stroke.Points[_selPoint].TypeString}{anchorNote}";
+        }
+        if (_selection.Count > 1)
+        {
+            var total = SelectionInOrder()
+                .Sum(m => StrokeAt(m.Layer, m.Stroke)?.Points.Count ?? 0);
+            var multi = $"{_selection.Count} strokes · {total} points{anchorNote}";
+            return _mode == EditMode.Carrying ? $"{multi} · Carrying" : multi;
+        }
+        var text = $"Stroke {_selStroke + 1} · {_document.Layers[_selLayer].Name} · " +
+                   $"{stroke.Points.Count} points{anchorNote}";
+        return _mode == EditMode.Carrying ? $"{text} · Carrying" : text;
     }
 
     private void UpdateStatus()
@@ -1600,6 +2733,7 @@ public partial class DocumentPage : ContentPage
             $"Grid: {settings.GridSpacing:0} pt · " +
             $"Points: {_livePoints.Count} · Strokes: {_document.StrokeCount} · " +
             $"Selection: {SelectionText()} · Layer: {_activeLayer}" +
+            (_rectActive ? " · Rectangle select" : "") +
             (_arcStage == ArcStage.Through ? " · Arc: through point next" :
              _arcStage == ArcStage.End ? " · Arc: end point next" : "") +
             (string.IsNullOrEmpty(_lastSetting) ? "" : $" · Set: {_lastSetting}");
@@ -1612,7 +2746,7 @@ public partial class DocumentPage : ContentPage
             var path = Path.Combine(Path.GetTempPath(), "FloatingMarkerWindows-keylog.txt");
             File.AppendAllText(path,
                 $"{DateTimeOffset.Now:O} source={source} key={stroke.Identity} " +
-                $"control={stroke.Control} shift={stroke.Shift} repeat={isRepeat}\n");
+                $"control={stroke.Control} shift={stroke.Shift} alt={stroke.Alt} repeat={isRepeat}\n");
         }
         catch
         {
@@ -1731,38 +2865,95 @@ public partial class DocumentPage : ContentPage
         if (_livePoints.Count > 0)
             DrawStroke(canvas, LiveStroke(), live: true);
 
-        // The selection, over the committed strokes: outline traced,
-        // bounding box dashed, points marked (fifth pass).
-        if (SelectedStroke is { } selectedStroke &&
-            _selLayer >= 0 && _selLayer < _document.Layers.Count &&
-            !_document.Layers[_selLayer].IsHidden)
+        // The selection, over the committed strokes: every selected
+        // stroke is traced and washed so the set reads at a glance.
+        // Control points are NOT part of a plain selection (sixth
+        // pass, FM's rule): they appear only in point editing, which
+        // Return activates. The transform anchor, when placed, is
+        // FM's purple anchor point.
+        if (_selection.Count > 0)
         {
-            DrawSelectionOverlay(canvas, selectedStroke);
+            foreach (var (layer, strokeIndex) in _selection)
+            {
+                if (layer < 0 || layer >= _document.Layers.Count ||
+                    _document.Layers[layer].IsHidden)
+                    continue;
+                var s = StrokeAt(layer, strokeIndex);
+                if (s is not null)
+                    DrawSelectionOverlay(canvas, s,
+                        primary: layer == _selLayer && strokeIndex == _selStroke);
+            }
+            if (_anchor is { } anchor)
+            {
+                using var anchorFill = new SKPaint
+                {
+                    Color = new SKColor(175, 82, 222), IsAntialias = true,
+                };
+                using var anchorPath = new SKPath();
+                var r = 6f / (float)_magnification;
+                anchorPath.MoveTo(anchor.X, anchor.Y - r);
+                anchorPath.LineTo(anchor.X + r, anchor.Y);
+                anchorPath.LineTo(anchor.X, anchor.Y + r);
+                anchorPath.LineTo(anchor.X - r, anchor.Y);
+                anchorPath.Close();
+                canvas.DrawPath(anchorPath, anchorFill);
+            }
+        }
+
+        // The selection rectangle while it is open (FM draws the
+        // rectangle on the active layer as it is steered).
+        if (_rectActive)
+        {
+            var rect = NormalizedRect(_rectA, _rectB);
+            using var rectFill = new SKPaint
+            {
+                Color = new SKColor(10, 132, 255, 24), IsAntialias = true,
+            };
+            canvas.DrawRect(rect, rectFill);
+            using var rectEdge = new SKPaint
+            {
+                Color = new SKColor(10, 132, 255), IsStroke = true, IsAntialias = true,
+                StrokeWidth = 1.2f / (float)_magnification,
+                PathEffect = SKPathEffect.CreateDash(
+                    new[] { 5f / (float)_magnification, 4f / (float)_magnification }, 0),
+            };
+            canvas.DrawRect(rect, rectEdge);
         }
 
         // Marker tip outline at the cursor (Marker Settings): the
         // tip's width, height (width x height %), shape and azimuth,
         // stroked in the current ink colour. Azimuth rotates the tip
-        // clockwise from up, as on FM's circular slider.
+        // clockwise from up, as on FM's circular slider. While the
+        // pointer is over the canvas, the OS cursor itself is this
+        // tip (CanvasTipCursor) at this very spot, so the outline is
+        // drawn only when the pointer is elsewhere — keyboard
+        // steering — or no custom cursor could be created.
+        var showTipOutline = true;
+#if WINDOWS
+        showTipOutline = !_pointerOverCanvas ||
+            _tipCursor is null || !_tipCursor.HasCustomCursor ||
+            _tipCursorOversize;
+#endif
         var ms = MarkerSettings.Current;
         var ink = ms.InkColor;
         var inkColor = new SKColor(
             (byte)(ink.Red * 255), (byte)(ink.Green * 255),
             (byte)(ink.Blue * 255), (byte)(ink.Alpha * 255));
-        canvas.Save();
-        canvas.Translate(_cursor);
-        canvas.RotateDegrees((float)ms.AzimuthDegrees);
-        using (var tipFill = new SKPaint
-               {
-                   Color = inkColor.WithAlpha(36), IsAntialias = true,
-               })
-        using (var tipStroke = new SKPaint
-               {
-                   Color = inkColor.WithAlpha(210), IsStroke = true,
-                   IsAntialias = true,
-                   StrokeWidth = 1.4f / (float)_magnification,
-               })
+        if (showTipOutline)
         {
+            canvas.Save();
+            canvas.Translate(_cursor);
+            canvas.RotateDegrees((float)ms.AzimuthDegrees);
+            using var tipFill = new SKPaint
+            {
+                Color = inkColor.WithAlpha(36), IsAntialias = true,
+            };
+            using var tipStroke = new SKPaint
+            {
+                Color = inkColor.WithAlpha(210), IsStroke = true,
+                IsAntialias = true,
+                StrokeWidth = 1.4f / (float)_magnification,
+            };
             var w = (float)ms.BrushWidth;
             var h = Math.Max(1f, (float)ms.TipHeight);
             switch (ms.BrushTip)
@@ -1780,22 +2971,17 @@ public partial class DocumentPage : ContentPage
                     canvas.DrawCircle(0, 0, w / 2, tipStroke);
                     break;
             }
+            canvas.Restore();
         }
-        canvas.Restore();
 
-        // Key-click crosshair cursor, in document coordinates.
-        using var hair = new SKPaint
-        {
-            Color = new SKColor(30, 100, 220), IsStroke = true, IsAntialias = true,
-            StrokeWidth = 1.6f / (float)_magnification,
-        };
-        canvas.DrawLine(_cursor.X - 13, _cursor.Y, _cursor.X + 13, _cursor.Y, hair);
-        canvas.DrawLine(_cursor.X, _cursor.Y - 13, _cursor.X, _cursor.Y + 13, hair);
-        canvas.DrawCircle(_cursor.X, _cursor.Y, 3.5f, hair);
+        // No crosshair (sixth pass): the brush tip is the cursor —
+        // as the OS cursor's own image while the pointer is over the
+        // canvas, and as the outline above while steering by keys.
+        // The crosshair was the earlier passes' stand-in.
         canvas.Restore();
     }
 
-    private void DrawSelectionOverlay(SKCanvas canvas, DocStroke stroke)
+    private void DrawSelectionOverlay(SKCanvas canvas, DocStroke stroke, bool primary)
     {
         var accent = new SKColor(10, 132, 255);
         try
@@ -1803,17 +2989,26 @@ public partial class DocumentPage : ContentPage
             var outline = stroke.OutlinePath();
             if (!outline.IsEmpty)
             {
+                // A translucent wash plus a firm trace: the selected
+                // set must be unmistakable at a glance (the user did
+                // not see the fifth pass's selection; this is the
+                // fix).
+                using var wash = new SKPaint
+                {
+                    Color = accent.WithAlpha(44), IsAntialias = true,
+                };
+                canvas.DrawPath(outline, wash);
                 using var edge = new SKPaint
                 {
                     Color = accent, IsStroke = true, IsAntialias = true,
-                    StrokeWidth = 2f / (float)_magnification,
+                    StrokeWidth = 2.6f / (float)_magnification,
                 };
                 canvas.DrawPath(outline, edge);
                 var b = outline.Bounds;
                 using var box = new SKPaint
                 {
-                    Color = accent.WithAlpha(140), IsStroke = true, IsAntialias = true,
-                    StrokeWidth = 1f / (float)_magnification,
+                    Color = accent.WithAlpha(170), IsStroke = true, IsAntialias = true,
+                    StrokeWidth = 1.2f / (float)_magnification,
                     PathEffect = SKPathEffect.CreateDash(
                         new[] { 6f / (float)_magnification, 4f / (float)_magnification }, 0),
                 };
@@ -1822,8 +3017,13 @@ public partial class DocumentPage : ContentPage
         }
         catch
         {
-            // A stroke that cannot resolve still gets its point markers.
+            // A stroke that cannot resolve still gets highlighted by
+            // its points when they are shown.
         }
+        // Control points belong to point editing only (Return); a
+        // plain selection shows none.
+        if (!primary || _mode != EditMode.PointEditing)
+            return;
         using var dotFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
         using var dotEdge = new SKPaint
         {
@@ -1851,11 +3051,20 @@ public partial class DocumentPage : ContentPage
         }
     }
 
+    private SKPoint _liveCacheCursor;
+    private int _liveCacheCount = -1;
+    private ArcStage _liveCacheArc;
+
     private DocStroke LiveStroke()
     {
+        // The live stroke's preview depends on the deposited points,
+        // the arc stage, and the cursor (the trailing point and the
+        // pending arc end both sit on it), so the cache keys on all
+        // three.
         if (_liveStrokeCache is not null &&
-            _liveStrokeCache.Points.Count == _livePoints.Count &&
-            _arcStage != ArcStage.End)
+            _liveCacheCount == _livePoints.Count &&
+            _liveCacheCursor == _cursor &&
+            _liveCacheArc == _arcStage)
             return _liveStrokeCache;
         var ms = MarkerSettings.Current;
         var stroke = new DocStroke
@@ -1865,6 +3074,26 @@ public partial class DocumentPage : ContentPage
             RepresentationMode = ms.RepresentationMode,
         };
         stroke.Points.AddRange(_livePoints.Select(p => p.Clone()));
+        if (_arcStage == ArcStage.None && _livePoints.Count > 0)
+        {
+            // FM's trailing point (LineWorkInteractionEntity
+            // .mouseMoved): the live stroke's last point follows the
+            // cursor — mouse or keyboard steered — until the next
+            // key-click fixes it with a deposit. Previewed here as a
+            // B-spline point at the cursor carrying the current
+            // settings, so the swept fill steers live.
+            stroke.Points.Add(new DocPoint
+            {
+                X = _cursor.X,
+                Y = _cursor.Y,
+                Kind = DocPointKind.BSpline,
+                AzimuthRad = ms.AzimuthDegrees * Math.PI / 180.0,
+                BrushWidth = ms.BrushWidth,
+                BrushHeight = ms.TipHeight,
+                CornerRoundingType = DrawingSettings.Current.CornerRoundingType,
+                RoundedCornerSegmentLength = DrawingSettings.Current.CornerLength,
+            });
+        }
         if (_arcStage == ArcStage.End)
         {
             // Live preview of the pending arc end at the cursor: the
@@ -1881,6 +3110,9 @@ public partial class DocumentPage : ContentPage
             });
         }
         _liveStrokeCache = stroke;
+        _liveCacheCount = _livePoints.Count;
+        _liveCacheCursor = _cursor;
+        _liveCacheArc = _arcStage;
         return stroke;
     }
 
@@ -1963,12 +3195,10 @@ public partial class DocumentPage : ContentPage
             spinePath.MoveTo((float)_livePoints[0].X, (float)_livePoints[0].Y);
             foreach (var p in _livePoints.Skip(1))
                 spinePath.LineTo((float)p.X, (float)p.Y);
-            if (_arcStage == ArcStage.Through)
-            {
-                // The arc's through point is still pending: a guide
-                // segment runs from the arc's start to the cursor.
-                spinePath.LineTo(_cursor.X, _cursor.Y);
-            }
+            // The trailing segment: from the last deposited point to
+            // the cursor, where the trailing point rides (and where a
+            // pending arc's through/end point will land).
+            spinePath.LineTo(_cursor.X, _cursor.Y);
             canvas.DrawPath(spinePath, spinePaint);
             using var dotFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
             using var dotEdge = new SKPaint
@@ -2128,9 +3358,175 @@ public partial class DocumentPage : ContentPage
     // drawer control or an on-screen key cannot move keyboard focus away
     // from the window's key route.
 
+#if WINDOWS
+    private CanvasTipCursor? _tipCursor;
+#endif
+    // True while the pointer is over the paper canvas (touch
+    // Entered/Exited): then the OS cursor shows the tip and the
+    // in-canvas tip outline stands down.
+    private bool _pointerOverCanvas;
+
+    // True when the tip is larger than the system cursor size:
+    // the OS cursor is then blank (hide) and the canvas draws the
+    // tip's true-size outline at the pointer (draw). See
+    // RegenerateTipCursor.
+    private bool _tipCursorOversize;
+
+    // The tip cursor needs the canvas' platform view, which may
+    // not exist on the first attach attempt; retry on every call
+    // until it installs.
+    private void TryInstallTipCursor()
+    {
+#if WINDOWS
+        if (_tipCursor is not null)
+            return;
+        try
+        {
+            if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window nativeWindow)
+            {
+                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(nativeWindow);
+                _tipCursor = CanvasTipCursor.Install(hwnd, CanvasClientRectPx);
+                if (_tipCursor is not null)
+                    RegenerateTipCursor();
+            }
+        }
+        catch
+        {
+            // The custom cursor is the canvas' pointer presentation;
+            // a failure here must never take the page down (and is
+            // reported by the cursor's own diagnostic log).
+        }
+#endif
+    }
+
+    // Render the current brush tip (Marker Settings: shape, width x
+    // height %, azimuth, ink colour) as the OS cursor's image. The
+    // rotated tip is centred in the bitmap; the hotspot is the
+    // centre — the tip's own centre, where deposits land.
+    private void RegenerateTipCursor()
+    {
+#if WINDOWS
+        if (_tipCursor is null)
+            return;
+        var ms = MarkerSettings.Current;
+        // The cursor is a screen object: the tip's on-screen size
+        // is its document size times the magnification.
+        var w = Math.Max(2.0, ms.BrushWidth) * _magnification;
+        var h = Math.Max(2.0, ms.TipHeight) * _magnification;
+        var azimuth = ms.AzimuthDegrees * Math.PI / 180.0;
+        var cos = Math.Abs(Math.Cos(azimuth));
+        var sin = Math.Abs(Math.Sin(azimuth));
+        var boxW = ms.BrushTip is BrushTipKind.Uniform or BrushTipKind.UniformPath
+            ? w
+            : w * cos + h * sin;
+        var boxH = ms.BrushTip is BrushTipKind.Uniform or BrushTipKind.UniformPath
+            ? w
+            : w * sin + h * cos;
+        // Platform cap: Windows presents cursors at the system
+        // cursor size (SM_CXCURSOR, 32 px at 100% scaling on the
+        // test rig). A tip larger than that would be scaled down
+        // by the OS and misrepresent its true size, so past the cap
+        // the port switches to hide-and-draw: a blank (transparent)
+        // OS cursor plus the tip's true-size outline drawn on the
+        // canvas at the pointer. The switch is logged, not silent.
+        var cap = CanvasTipCursor.SystemCursorSize;
+        if (Math.Max(boxW, boxH) > cap)
+        {
+            if (!_tipCursorOversize)
+                CanvasTipCursor.Log(
+                    $"tip oversize {boxW:0}x{boxH:0} px exceeds system cursor {cap} px: hide-and-draw fallback");
+            _tipCursorOversize = true;
+            _tipCursor.UpdateBlank();
+            return;
+        }
+        _tipCursorOversize = false;
+        const double pad = 4;
+        var scale = Math.Min(1.0, 240.0 / Math.Max(boxW, boxH));
+        var bitmapW = Math.Max(4, (int)Math.Ceiling((boxW + pad * 2) * scale));
+        var bitmapH = Math.Max(4, (int)Math.Ceiling((boxH + pad * 2) * scale));
+        using var bitmap = new SKBitmap(bitmapW, bitmapH, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using (var canvas = new SKCanvas(bitmap))
+        {
+            canvas.Clear(SKColors.Transparent);
+            canvas.Translate(bitmapW / 2f, bitmapH / 2f);
+            canvas.Scale((float)scale);
+            canvas.RotateDegrees((float)ms.AzimuthDegrees);
+            var ink = ms.InkColor;
+            var inkColor = new SKColor(
+                (byte)(ink.Red * 255), (byte)(ink.Green * 255),
+                (byte)(ink.Blue * 255), (byte)(ink.Alpha * 255));
+            using var fill = new SKPaint
+            {
+                Color = inkColor.WithAlpha(90), IsAntialias = true,
+            };
+            using var edge = new SKPaint
+            {
+                Color = inkColor, IsStroke = true, IsAntialias = true,
+                StrokeWidth = 2f / (float)scale,
+            };
+            var fw = (float)w;
+            var fh = (float)h;
+            switch (ms.BrushTip)
+            {
+                case BrushTipKind.Ellipse:
+                    canvas.DrawOval(0, 0, fw / 2, fh / 2, fill);
+                    canvas.DrawOval(0, 0, fw / 2, fh / 2, edge);
+                    break;
+                case BrushTipKind.Rectangle:
+                    canvas.DrawRect(-fw / 2, -fh / 2, fw, fh, fill);
+                    canvas.DrawRect(-fw / 2, -fh / 2, fw, fh, edge);
+                    break;
+                default:
+                    canvas.DrawCircle(0, 0, fw / 2, fill);
+                    canvas.DrawCircle(0, 0, fw / 2, edge);
+                    break;
+            }
+            canvas.Flush();
+        }
+        _tipCursor.UpdateTip(bitmap, bitmapW / 2, bitmapH / 2);
+#endif
+    }
+
+    // The paper canvas' bounds in window-client PHYSICAL pixels —
+    // the rectangle CanvasTipCursor hit-tests the pointer against.
+    private (double X, double Y, double Width, double Height)? CanvasClientRectPx()
+    {
+        var dip = CanvasDipRect();
+        if (dip is null)
+            return null;
+        var (x, y, width, height, scale) = dip.Value;
+        return (x * scale, y * scale, width * scale, height * scale);
+    }
+
+    // The paper canvas' bounds in window-client DIPs plus the
+    // rasterization scale.
+    private (double X, double Y, double Width, double Height, double Scale)? CanvasDipRect()
+    {
+#if WINDOWS
+        try
+        {
+            if (PaperCanvas.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement element ||
+                element.XamlRoot is null)
+                return null;
+            var origin = element.TransformToVisual(null)
+                .TransformPoint(new Windows.Foundation.Point(0, 0));
+            return (origin.X, origin.Y, element.ActualWidth, element.ActualHeight,
+                element.XamlRoot.RasterizationScale);
+        }
+        catch
+        {
+            return null;
+        }
+#else
+        return null;
+#endif
+    }
+
     private void AttachNativeKeyHandlers()
     {
 #if WINDOWS
+        TryInstallTipCursor();
+        TryInstallBridgePointer();
         if (_nativeKeyHandlersAttached)
             return;
         // Preferred root: the native window's Content (the true XAML root
@@ -2167,13 +3563,16 @@ public partial class DocumentPage : ContentPage
             _physicalControlDown = true;
         else if (identity == "Shift")
             _physicalShiftDown = true;
+        else if (identity == "Alt")
+            _physicalAltDown = true;
         _physicalDown.Add(identity);
         SetKeyVisual(identity, true);
 
-        if (identity is not ("Control" or "Shift"))
+        if (identity is not ("Control" or "Shift" or "Alt"))
         {
             HandleKeyClick(
-                new KeyStroke(identity, _physicalControlDown, _physicalShiftDown),
+                new KeyStroke(identity, _physicalControlDown, _physicalShiftDown,
+                    _physicalAltDown),
                 KeySource.Physical, args.KeyStatus.WasKeyDown);
         }
         args.Handled = true;
@@ -2188,6 +3587,8 @@ public partial class DocumentPage : ContentPage
             _physicalControlDown = false;
         else if (identity == "Shift")
             _physicalShiftDown = false;
+        else if (identity == "Alt")
+            _physicalAltDown = false;
         _physicalDown.Remove(identity);
         SetKeyVisual(identity, identity == "Control" && _onScreenControlLatch);
         args.Handled = true;
@@ -2207,6 +3608,7 @@ public partial class DocumentPage : ContentPage
         VirtualKey.Tab => "Tab",
         VirtualKey.Control or VirtualKey.LeftControl or VirtualKey.RightControl => "Control",
         VirtualKey.Shift or VirtualKey.LeftShift or VirtualKey.RightShift => "Shift",
+        VirtualKey.Menu or VirtualKey.LeftMenu or VirtualKey.RightMenu => "Alt",
         VirtualKey.Number0 => "0",
         VirtualKey.Number1 => "1",
         VirtualKey.Number2 => "2",
