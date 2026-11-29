@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="FloatingMarkerWindows.DrawingSettingsPage"
+             Title="Drawing Settings"
+             BackgroundColor="#262628">
+    <Grid RowDefinitions="Auto,*">
+        <!-- Jump bar: FM builds a "Jump to Section..." popup from the
+             panel-box labels (InkAndLineSettingsManager.compileListOfPanelBoxes);
+             here it is a native Picker over the same section list. -->
+        <Grid Grid.Row="0" ColumnDefinitions="Auto,*" Padding="10,8" ColumnSpacing="8"
+              BackgroundColor="#323234">
+            <Label Text="Jump to Section" TextColor="#F2F2F2" FontSize="13"
+                   VerticalOptions="Center" />
+            <Picker x:Name="JumpPicker" Grid.Column="1" AutomationId="SectionJumpPicker"
+                    Title="Jump to Section" TextColor="#F2F2F2" FontSize="13"
+                    BackgroundColor="#3A3A3C" />
+        </Grid>
+        <ScrollView x:Name="SectionScroll" Grid.Row="1" AutomationId="DrawingSettingsScroll">
+            <VerticalStackLayout x:Name="SectionStack" Spacing="10" Padding="10" />
+        </ScrollView>
+    </Grid>
+</ContentPage>

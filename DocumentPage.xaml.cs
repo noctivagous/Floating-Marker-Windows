@@ -39,6 +39,7 @@ public partial class DocumentPage : ContentPage
 
     private SKPoint _cursor = new(300, 220);
     private string _lastKey = "—";
+    private string _lastSetting = "";
     private string _activeLayer = "Layer 1";
     private string _inkColorName = "Black";
     private bool _inkOpen = true;
@@ -67,6 +68,7 @@ public partial class DocumentPage : ContentPage
         BuildMagnificationOptions();
         BuildKeyboardPanel();
         UpdateStatus();
+        DrawingSettings.Current.PropertyChanged += OnDrawingSettingsChanged;
         Loaded += (_, _) => AttachNativeKeyHandlers();
         Appearing += (_, _) => AttachNativeKeyHandlers();
         HandlerChanged += (_, _) => AttachNativeKeyHandlers();
@@ -531,12 +533,49 @@ public partial class DocumentPage : ContentPage
         WriteKeyLog(source, stroke, isRepeat);
     }
 
+    // Drawing Settings writes DrawingSettings.Current from its own
+    // window; mirror every change into the status readout, and redraw
+    // the canvas for the settings that already have a visible effect
+    // (grid spacing / visibility / colour, document background).
+    private void OnDrawingSettingsChanged(object? sender,
+        System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        var settings = DrawingSettings.Current;
+        var value = e.PropertyName switch
+        {
+            nameof(DrawingSettings.GridSpacing) => $"{settings.GridSpacing:0} pt",
+            nameof(DrawingSettings.ShowGrid) => settings.ShowGrid ? "show" : "hide",
+            nameof(DrawingSettings.GridSnapping) => settings.GridSnapping ? "on" : "off",
+            nameof(DrawingSettings.SnapAngle) => settings.SnapAngle ? "on" : "off",
+            nameof(DrawingSettings.SnapAngleInterval) => $"{settings.SnapAngleInterval:0}°",
+            nameof(DrawingSettings.CornerLength) => $"{settings.CornerLength:0} pt",
+            nameof(DrawingSettings.CornerRoundingType) => settings.CornerRoundingType,
+            nameof(DrawingSettings.VanishingPointCount) => $"{settings.VanishingPointCount}",
+            _ => "changed",
+        };
+        Dispatcher.Dispatch(() =>
+        {
+            _lastSetting = $"{e.PropertyName} {value}";
+            if (e.PropertyName is nameof(DrawingSettings.GridSpacing)
+                or nameof(DrawingSettings.ShowGrid)
+                or nameof(DrawingSettings.GridColor)
+                or nameof(DrawingSettings.DocumentBackground))
+            {
+                PaperCanvas.InvalidateSurface();
+            }
+            UpdateStatus();
+        });
+    }
+
     private void UpdateStatus()
     {
+        var settings = DrawingSettings.Current;
         StatusLabel.Text =
             $"Last key: {_lastKey} · Cursor: {_cursor.X:0}, {_cursor.Y:0} · " +
             $"Step: {CursorStep:0} · Zoom: {_magnification * 100:0}% · " +
-            $"Selection: none · Layer: {_activeLayer}";
+            $"Grid: {settings.GridSpacing:0} pt · " +
+            $"Selection: none · Layer: {_activeLayer}" +
+            (string.IsNullOrEmpty(_lastSetting) ? "" : $" · Set: {_lastSetting}");
     }
 
     private static void WriteKeyLog(KeySource source, KeyStroke stroke, bool isRepeat)
@@ -617,18 +656,32 @@ public partial class DocumentPage : ContentPage
 
         var docWidth = (float)(info.Width / _magnification);
         var docHeight = (float)(info.Height / _magnification);
-        using (var paper = new SKPaint { Color = SKColors.White })
+        // Paper colour and grid come from Drawing Settings.
+        var ds = DrawingSettings.Current;
+        var bg = ds.DocumentBackground;
+        using (var paper = new SKPaint
+               {
+                   Color = new SKColor(
+                       (byte)(bg.Red * 255), (byte)(bg.Green * 255),
+                       (byte)(bg.Blue * 255), (byte)(bg.Alpha * 255)),
+               })
             canvas.DrawRect(0, 0, docWidth, docHeight, paper);
 
-        using (var grid = new SKPaint
-               {
-                   Color = new SKColor(225, 225, 225), StrokeWidth = 1f / (float)_magnification,
-                   IsStroke = true,
-               })
+        if (ds.ShowGrid)
         {
-            for (var x = 25f; x < docWidth; x += 25f)
+            var step = (float)Math.Max(2, ds.GridSpacing);
+            var gc = ds.GridColor;
+            using var grid = new SKPaint
+            {
+                Color = new SKColor(
+                    (byte)(gc.Red * 255), (byte)(gc.Green * 255),
+                    (byte)(gc.Blue * 255), (byte)(gc.Alpha * 255)),
+                StrokeWidth = 1f / (float)_magnification,
+                IsStroke = true,
+            };
+            for (var x = step; x < docWidth; x += step)
                 canvas.DrawLine(x, 0, x, docHeight, grid);
-            for (var y = 25f; y < docHeight; y += 25f)
+            for (var y = step; y < docHeight; y += step)
                 canvas.DrawLine(0, y, docWidth, y, grid);
         }
 

@@ -43,7 +43,12 @@ public partial class App : Application
         foreach (var p in PanelCatalog.All.Where(p =>
                      p.Name is "Marker Settings" or "Drawing Settings"))
         {
-            var w = new Window(new PanelPage(p.Name, p.Purpose))
+            // Drawing Settings is a real settings panel (second pass);
+            // the other panels still use the placeholder page.
+            ContentPage page = p.Name == "Drawing Settings"
+                ? new DrawingSettingsPage()
+                : new PanelPage(p.Name, p.Purpose);
+            var w = new Window(page)
             {
                 Title = p.Name,
                 Width = p.W,
