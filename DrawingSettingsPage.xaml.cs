@@ -561,6 +561,8 @@ public partial class DrawingSettingsPage : ContentPage
         var doc = AddSection("DrawingDocument", "DRAWING DOCUMENT:");
         doc.Add(ColorRow("DocumentBackground", "background color:",
             () => _s.DocumentBackground, v => _s.DocumentBackground = v));
+        doc.Add(SwitchRow("ShowRulers", "show rulers:",
+            () => _s.ShowRulers, v => _s.ShowRulers = v));
 
         // NOISING OF LINES:
         var noise = AddSection("NoisingOfLines", "NOISING OF LINES:");

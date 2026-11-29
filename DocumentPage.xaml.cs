@@ -40,6 +40,43 @@ namespace FloatingMarkerWindows;
 //      as on NibGlider's spline board)   X  Redo
 //   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y  Undo / Redo
 //   Ctrl+S  Save .fmkr    Ctrl+O  Open .fmkr
+//
+// Selection & editing keys (fifth pass). FM's own bindings, from
+// keyboardMappingsDescriptions.plist: keycode 48 (Tab) is Select
+// (PaperLayer.selectAtCursor hit-tests at the cursor and makes the hit
+// drawable the selection; the titlebar shows "selected: N"), keycode
+// 49 (Space) is Cart (carting locks the selection to the cursor until
+// Space is pressed again), keycode 51 (Backspace) is Delete Selected
+// Objects. FM has no point-editing of committed strokes, so the
+// point-editing bindings below are this port's, built from the same
+// vocabulary (the deposit keys retype the point being edited, as FM's
+// point keys retype the trailing live point):
+//   Tab            Select the stroke at the cursor (Shift+Tab or a
+//                  repeated Tab at one spot cycles overlapping strokes)
+//   Space          Begin / end carting the selected stroke
+//   Backspace / Delete (idle, selection)  Delete the selected stroke
+//   Ctrl+D         Duplicate the selected stroke (invented binding)
+//   Enter          Enter / leave point editing on the selected stroke
+//   In point editing:
+//     Tab / Shift+Tab   Next / previous point
+//     Arrows, H, J      Move the current point (the cursor follows)
+//     F/S/D/G/E/C/T/B   Retype the current point to that kind
+//     I                 Insert a point after the current one, at the
+//                       cursor (invented binding)
+//     Backspace/Delete  Delete the current point
+//     Escape            Leave point editing (selection stays)
+//   Escape (selection, idle)  Clear the selection
+//
+// Arc by three points (fifth pass): FM's key is 6 ("Arc By Three
+// Points": pressed at three locations — start, through, end;
+// LineWorkInteractionEntity.arcByThreePointsKeyPress). In this port's
+// deposit model: with points already down, the last point is the
+// start and two 6-presses deposit the through (arcByThreeP1) and end
+// (arcByThreeP2) points; from an empty stroke the first 6 deposits
+// the start as a hard corner. Sequencing follows NibGlider's
+// PathDrawingSession: any other point key while the end is pending
+// completes the arc as its end, and Escape/Q cancels only the arc's
+// own points, never the rest of the live stroke.
 public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
@@ -70,6 +107,34 @@ public partial class DocumentPage : ContentPage
     private readonly FmDocument _document = FmDocument.CreateDefault();
     private readonly List<DocPoint> _livePoints = new();
     private DocStroke? _liveStrokeCache;
+
+    // Selection & editing (fifth pass). The mode is always visible in
+    // the status readout: a selection names itself, point editing
+    // names the current point, carting names itself.
+    private enum EditMode { Idle, Selected, PointEditing, Carrying }
+
+    private EditMode _mode = EditMode.Idle;
+    private int _selLayer = -1;
+    private int _selStroke = -1;
+    private int _selPoint = -1;
+    // Tab-cycling memory: the cursor spot and hit-list position of the
+    // last Tab selection, so a repeated Tab walks overlapping strokes.
+    private SKPoint _tabSpot;
+    private int _tabIndex = -1;
+    // One undo step per contiguous editing action: the tag of the
+    // action that already pushed its snapshot, reset whenever the
+    // action type or target changes.
+    private string? _editUndoTag;
+    private SKPoint _carryLast;
+
+    // The arc-by-three-points sequence: None, Through (start down,
+    // through point pending), End (through down, end pending).
+    // _arcOwnPoints counts the points this sequence itself deposited,
+    // so cancelling removes exactly those.
+    private enum ArcStage { None, Through, End }
+
+    private ArcStage _arcStage = ArcStage.None;
+    private int _arcOwnPoints;
     private string? _currentFilePath;
     private string _inkColorName = "Black";
     private bool _inkOpen = true;
@@ -104,6 +169,7 @@ public partial class DocumentPage : ContentPage
         Loaded += (_, _) =>
         {
             AttachNativeKeyHandlers();
+            ApplyRulerVisibility();
             // Opening a file passed on the command line is the Windows
             // convention for "open with"; it also gives the round-trip
             // test a deterministic reopen path.
@@ -318,6 +384,9 @@ public partial class DocumentPage : ContentPage
             {
                 Command = new Command(() =>
                 {
+                    // Selection indices are per-layer; switching the
+                    // active layer drops any selection.
+                    ResetEditState();
                     _document.ActiveLayerIndex = capturedIndex;
                     _activeLayer = _document.ActiveLayer.Name;
                     RefreshLayerRows();
@@ -344,7 +413,7 @@ public partial class DocumentPage : ContentPage
         {
             _activeLayer = _document.ActiveLayer.Name;
             RebuildLayerRows();
-            PaperCanvas.InvalidateSurface();
+            InvalidateCanvas();
             UpdateStatus();
         });
     }
@@ -376,7 +445,7 @@ public partial class DocumentPage : ContentPage
                     MagnificationMenu.IsVisible = false;
                     RefreshMagnificationOptions();
                     OnPropertyChanged(nameof(MagnificationLabelText));
-                    PaperCanvas.InvalidateSurface();
+                    InvalidateCanvas();
                     UpdateStatus();
                 }),
             });
@@ -588,10 +657,16 @@ public partial class DocumentPage : ContentPage
         if (stroke.Control && identity == "Z")
         {
             if (stroke.Shift) _document.Redo(); else _document.Undo();
+            ResetEditState();
         }
         else if (stroke.Control && identity == "Y")
         {
             _document.Redo();
+            ResetEditState();
+        }
+        else if (stroke.Control && identity == "D" && SelectedStroke is not null)
+        {
+            DuplicateSelected();
         }
         else if (stroke.Control && identity == "S")
         {
@@ -610,6 +685,42 @@ public partial class DocumentPage : ContentPage
             _shadingOn = !_shadingOn;
             RefreshChipStates();
         }
+        else if (!stroke.Control && _mode == EditMode.Carrying)
+        {
+            // Carting (FM: Space locks the selection to the cursor
+            // until Space is pressed again): Space/Enter/Escape set
+            // the stroke down where it is; movement keys carry it;
+            // every other key is ignored until it is set down.
+            if (identity is ("Space" or "Enter" or "Escape"))
+                EndCarry();
+            else
+                MoveCursor(identity, carry: true);
+        }
+        else if (!stroke.Control && _mode == EditMode.PointEditing)
+        {
+            TryPointEditKey(identity, stroke);
+        }
+        else if (!stroke.Control && identity == "Tab" && _livePoints.Count == 0)
+        {
+            SelectAtCursor(backward: stroke.Shift);
+        }
+        else if (!stroke.Control && identity == "Space" && _mode == EditMode.Selected)
+        {
+            StartCarry();
+        }
+        else if (!stroke.Control && identity == "Enter" && _mode == EditMode.Selected)
+        {
+            EnterPointEditing();
+        }
+        else if (!stroke.Control && identity == "Escape" && _mode == EditMode.Selected)
+        {
+            ClearSelection();
+        }
+        else if (!stroke.Control && identity is ("Backspace" or "Delete") &&
+                 _mode == EditMode.Selected && _livePoints.Count == 0)
+        {
+            DeleteSelected();
+        }
         else if (!stroke.Control && TryDrawingKey(identity))
         {
             // Handled by the drawing dispatch (deposit / finish /
@@ -625,36 +736,406 @@ public partial class DocumentPage : ContentPage
         }
         else
         {
-            var dx = 0.0;
-            var dy = 0.0;
-            switch (identity)
-            {
-                case "Left":
-                case "H":
-                    dx = -CursorStep;
-                    break;
-                case "Right":
-                    dx = CursorStep;
-                    break;
-                case "Up":
-                    dy = -CursorStep;
-                    break;
-                case "Down":
-                case "J":
-                    dy = CursorStep;
-                    break;
-            }
-            if (dx != 0 || dy != 0)
-            {
-                _cursor = new SKPoint(
-                    (float)Math.Clamp(_cursor.X + dx, 0, 1200),
-                    (float)Math.Clamp(_cursor.Y + dy, 0, 900));
-                PaperCanvas.InvalidateSurface();
-            }
+            MoveCursor(identity, carry: false);
         }
 
         UpdateStatus();
         WriteKeyLog(source, stroke, isRepeat);
+    }
+
+    private static (double Dx, double Dy) MovementDelta(string identity) => identity switch
+    {
+        "Left" or "H" => (-CursorStep, 0),
+        "Right" => (CursorStep, 0),
+        "Up" => (0, -CursorStep),
+        "Down" or "J" => (0, CursorStep),
+        _ => (0, 0),
+    };
+
+    // Cursor movement: arrows plus H (left) and J (down); K and L are
+    // FM's drawer keys, not movement keys. While carting, the carried
+    // stroke is translated by the cursor's actual (clamped) delta.
+    private void MoveCursor(string identity, bool carry)
+    {
+        var (dx, dy) = MovementDelta(identity);
+        if (dx == 0 && dy == 0)
+            return;
+        _cursor = new SKPoint(
+            (float)Math.Clamp(_cursor.X + dx, 0, 1200),
+            (float)Math.Clamp(_cursor.Y + dy, 0, 900));
+        if (carry && SelectedStroke is { } carried)
+        {
+            var ddx = _cursor.X - _carryLast.X;
+            var ddy = _cursor.Y - _carryLast.Y;
+            if (ddx != 0 || ddy != 0)
+            {
+                foreach (var p in carried.Points)
+                {
+                    p.X += ddx;
+                    p.Y += ddy;
+                }
+                carried.Invalidate();
+                _document.NotifyChanged();
+            }
+            _carryLast = _cursor;
+        }
+        InvalidateCanvas();
+    }
+
+    // ---------- selection & editing (fifth pass) ----------
+
+    private DocStroke? SelectedStroke =>
+        _selLayer >= 0 && _selLayer < _document.Layers.Count &&
+        _selStroke >= 0 && _selStroke < _document.Layers[_selLayer].Strokes.Count
+            ? _document.Layers[_selLayer].Strokes[_selStroke]
+            : null;
+
+    private void ResetEditState()
+    {
+        _mode = EditMode.Idle;
+        _selLayer = -1;
+        _selStroke = -1;
+        _selPoint = -1;
+        _editUndoTag = null;
+        InvalidateCanvas();
+    }
+
+    private void ClearSelection() => ResetEditState();
+
+    // One undo step per contiguous editing action: the first call for
+    // a tag pushes the snapshot; repeats (a run of point moves, a
+    // carry) reuse it. Structural edits push directly and reset the
+    // tag.
+    private void PushEditUndo(string tag)
+    {
+        if (_editUndoTag == tag)
+            return;
+        _document.PushUndoSnapshot();
+        _editUndoTag = tag;
+    }
+
+    // FM: selectAtCursor hit-tests at the cursor and makes the hit
+    // drawable the selection. A stroke is hit when the cursor lies
+    // inside its swept outline or within reach of its spine. Repeated
+    // Tab at one spot cycles the hits, nearest first (Shift+Tab walks
+    // backwards) — the cycling is this port's extension; FM selects
+    // the single hit.
+    private void SelectAtCursor(bool backward)
+    {
+        var hits = new List<(int Layer, int Stroke, double Distance)>();
+        for (var li = _document.Layers.Count - 1; li >= 0; li--)
+        {
+            var layer = _document.Layers[li];
+            if (layer.IsHidden)
+                continue;
+            for (var si = layer.Strokes.Count - 1; si >= 0; si--)
+            {
+                var s = layer.Strokes[si];
+                if (s.Points.Count == 0)
+                    continue;
+                var reach = Math.Max(12,
+                    s.Points.Max(p => Math.Max(p.BrushWidth, p.BrushHeight)) * 0.75);
+                var d = DistanceToStroke(s, _cursor);
+                if (d <= reach)
+                    hits.Add((li, si, d));
+            }
+        }
+        if (hits.Count == 0)
+        {
+            _tabIndex = -1;
+            ClearSelection();
+            return;
+        }
+        hits.Sort((a, b) => a.Distance.CompareTo(b.Distance));
+        var sameSpot = _tabIndex >= 0 &&
+                       Math.Abs(_cursor.X - _tabSpot.X) < 0.5 &&
+                       Math.Abs(_cursor.Y - _tabSpot.Y) < 0.5;
+        var idx = sameSpot
+            ? ((_tabIndex + (backward ? -1 : 1)) % hits.Count + hits.Count) % hits.Count
+            : backward ? hits.Count - 1 : 0;
+        _tabSpot = _cursor;
+        _tabIndex = idx;
+        var hit = hits[idx];
+        _selLayer = hit.Layer;
+        _selStroke = hit.Stroke;
+        _selPoint = -1;
+        _mode = EditMode.Selected;
+        _editUndoTag = null;
+        InvalidateCanvas();
+    }
+
+    private static double DistanceToStroke(DocStroke stroke, SKPoint point)
+    {
+        try
+        {
+            if (stroke.Tip != BrushTipKind.UniformPath)
+            {
+                var outline = stroke.OutlinePath();
+                if (!outline.IsEmpty && outline.Contains(point.X, point.Y))
+                    return 0;
+            }
+        }
+        catch
+        {
+            // An unresolvable stroke still hit-tests by its spine.
+        }
+        var spine = stroke.SpineSamples();
+        var best = double.MaxValue;
+        for (var i = 0; i + 1 < spine.Count; i++)
+        {
+            var a = spine[i];
+            var b = spine[i + 1];
+            var abx = b.X - a.X;
+            var aby = b.Y - a.Y;
+            var len2 = abx * abx + aby * aby;
+            var t = len2 > 1e-12
+                ? Math.Clamp(((point.X - a.X) * abx + (point.Y - a.Y) * aby) / len2, 0, 1)
+                : 0;
+            var px = a.X + abx * t;
+            var py = a.Y + aby * t;
+            var d = Math.Sqrt(Math.Pow(point.X - px, 2) + Math.Pow(point.Y - py, 2));
+            if (d < best)
+                best = d;
+        }
+        if (spine.Count == 1)
+            best = Math.Sqrt(
+                Math.Pow(point.X - spine[0].X, 2) + Math.Pow(point.Y - spine[0].Y, 2));
+        return best;
+    }
+
+    // Carting (FM's Space key): the selection locks to the cursor and
+    // follows it until Space is pressed again. The whole carry is one
+    // undo step, pushed here at the start.
+    private void StartCarry()
+    {
+        if (SelectedStroke is null)
+            return;
+        _document.PushUndoSnapshot();
+        _editUndoTag = null;
+        _carryLast = _cursor;
+        _mode = EditMode.Carrying;
+        InvalidateCanvas();
+    }
+
+    private void EndCarry()
+    {
+        if (_mode != EditMode.Carrying)
+            return;
+        _mode = EditMode.Selected;
+        InvalidateCanvas();
+    }
+
+    private void DeleteSelected()
+    {
+        if (SelectedStroke is null)
+            return;
+        _document.PushUndoSnapshot();
+        _document.RemoveStrokeAt(_selLayer, _selStroke);
+        ResetEditState();
+    }
+
+    private void DuplicateSelected()
+    {
+        var source = SelectedStroke;
+        if (source is null)
+            return;
+        _document.PushUndoSnapshot();
+        var copy = source.Clone();
+        foreach (var p in copy.Points)
+        {
+            p.X += 20;
+            p.Y += 20;
+        }
+        _document.InsertStrokeAt(_selLayer, _selStroke + 1, copy);
+        _selStroke += 1;
+        _mode = EditMode.Selected;
+        _selPoint = -1;
+        _editUndoTag = null;
+        InvalidateCanvas();
+    }
+
+    // ---------- point editing (fifth pass; FM has no equivalent) ----------
+
+    private void EnterPointEditing()
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null || stroke.Points.Count == 0)
+            return;
+        _mode = EditMode.PointEditing;
+        _selPoint = 0;
+        _editUndoTag = null;
+        var p = stroke.Points[0];
+        _cursor = new SKPoint((float)p.X, (float)p.Y);
+        InvalidateCanvas();
+    }
+
+    private void ExitPointEditing()
+    {
+        _mode = EditMode.Selected;
+        _selPoint = -1;
+        _editUndoTag = null;
+        InvalidateCanvas();
+    }
+
+    private void TryPointEditKey(string identity, KeyStroke stroke)
+    {
+        if (SelectedStroke is null)
+        {
+            ResetEditState();
+            return;
+        }
+        switch (identity)
+        {
+            case "Enter":
+            case "Escape":
+                ExitPointEditing();
+                return;
+            case "Tab":
+                CyclePoint(stroke.Shift ? -1 : 1);
+                return;
+            case "I":
+                InsertPointAfterCurrent();
+                return;
+            case "Backspace":
+            case "Delete":
+                DeleteCurrentPoint();
+                return;
+            // The deposit keys retype the point being edited, as FM's
+            // point keys retype the trailing live point.
+            case "F":
+            case "S":
+                RetypeCurrentPoint(DocPointKind.BSpline);
+                return;
+            case "D":
+                RetypeCurrentPoint(DocPointKind.RoundedCorner);
+                return;
+            case "G":
+                RetypeCurrentPoint(DocPointKind.HardCorner);
+                return;
+            case "E":
+                RetypeCurrentPoint(DocPointKind.RoundedCornerBowedLine, CurrentBow(facingA: true));
+                return;
+            case "C":
+                RetypeCurrentPoint(DocPointKind.RoundedCornerBowedLine, CurrentBow(facingA: false));
+                return;
+            case "T":
+                RetypeCurrentPoint(DocPointKind.HardCornerBowedLine, CurrentBow(facingA: true));
+                return;
+            case "B":
+                RetypeCurrentPoint(DocPointKind.HardCornerBowedLine, CurrentBow(facingA: false));
+                return;
+        }
+        var (dx, dy) = MovementDelta(identity);
+        if (dx != 0 || dy != 0)
+            MoveCurrentPoint(dx, dy);
+        // Every other key is ignored while point editing. (Ctrl+arrows
+        // fall through the main dispatch and move the cursor alone,
+        // which is how a spot is chosen for Insert.)
+    }
+
+    private void CyclePoint(int direction)
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null || stroke.Points.Count == 0)
+            return;
+        _selPoint = ((_selPoint + direction) % stroke.Points.Count
+                     + stroke.Points.Count) % stroke.Points.Count;
+        _editUndoTag = null;
+        var p = stroke.Points[_selPoint];
+        _cursor = new SKPoint((float)p.X, (float)p.Y);
+        InvalidateCanvas();
+    }
+
+    private void MoveCurrentPoint(double dx, double dy)
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null || _selPoint < 0 || _selPoint >= stroke.Points.Count)
+            return;
+        PushEditUndo($"move-point:{_selLayer}:{_selStroke}:{_selPoint}");
+        var p = stroke.Points[_selPoint];
+        p.X = Math.Clamp(p.X + dx, 0, 1200);
+        p.Y = Math.Clamp(p.Y + dy, 0, 900);
+        stroke.Invalidate();
+        _cursor = new SKPoint((float)p.X, (float)p.Y);
+        _document.NotifyChanged();
+        InvalidateCanvas();
+    }
+
+    private void RetypeCurrentPoint(DocPointKind kind, DocBow? bow = null)
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null || _selPoint < 0 || _selPoint >= stroke.Points.Count)
+            return;
+        PushEditUndo($"retype:{_selLayer}:{_selStroke}:{_selPoint}");
+        BreakArcPair(stroke, _selPoint);
+        var point = stroke.Points[_selPoint];
+        point.Kind = kind;
+        point.Bow = bow;
+        stroke.Invalidate();
+        _document.NotifyChanged();
+        InvalidateCanvas();
+    }
+
+    // An arc's through/end records are a pair: retyping or deleting
+    // one side leaves the other meaningless (and the engine refuses an
+    // unpaired arc), so the partner reverts to a plain B-spline point.
+    private static void BreakArcPair(DocStroke stroke, int index)
+    {
+        var kind = stroke.Points[index].Kind;
+        if (kind == DocPointKind.ArcByThreeP1 && index + 1 < stroke.Points.Count &&
+            stroke.Points[index + 1].Kind == DocPointKind.ArcByThreeP2)
+            stroke.Points[index + 1].Kind = DocPointKind.BSpline;
+        if (kind == DocPointKind.ArcByThreeP2 && index - 1 >= 0 &&
+            stroke.Points[index - 1].Kind == DocPointKind.ArcByThreeP1)
+            stroke.Points[index - 1].Kind = DocPointKind.BSpline;
+    }
+
+    private void DeleteCurrentPoint()
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null || _selPoint < 0 || _selPoint >= stroke.Points.Count)
+            return;
+        _document.PushUndoSnapshot();
+        _editUndoTag = null;
+        BreakArcPair(stroke, _selPoint);
+        stroke.Points.RemoveAt(_selPoint);
+        if (stroke.Points.Count == 0)
+        {
+            _document.RemoveStrokeAt(_selLayer, _selStroke);
+            ResetEditState();
+            return;
+        }
+        stroke.Invalidate();
+        _selPoint = Math.Min(_selPoint, stroke.Points.Count - 1);
+        var p = stroke.Points[_selPoint];
+        _cursor = new SKPoint((float)p.X, (float)p.Y);
+        _document.NotifyChanged();
+        InvalidateCanvas();
+    }
+
+    private void InsertPointAfterCurrent()
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null || _selPoint < 0 || _selPoint >= stroke.Points.Count)
+            return;
+        _document.PushUndoSnapshot();
+        _editUndoTag = null;
+        var insertAt = _selPoint + 1;
+        // Never split an arc pair: inserting between the through point
+        // and its end would unpair them, so the new point goes after
+        // the end point instead.
+        if (stroke.Points[_selPoint].Kind == DocPointKind.ArcByThreeP1 &&
+            insertAt < stroke.Points.Count &&
+            stroke.Points[insertAt].Kind == DocPointKind.ArcByThreeP2)
+            insertAt++;
+        var point = stroke.Points[_selPoint].Clone();
+        point.X = _cursor.X;
+        point.Y = _cursor.Y;
+        stroke.Points.Insert(insertAt, point);
+        stroke.Invalidate();
+        _selPoint = insertAt;
+        _document.NotifyChanged();
+        InvalidateCanvas();
     }
 
     // ---------- drawing (fourth pass) ----------
@@ -677,6 +1158,7 @@ public partial class DocumentPage : ContentPage
             case "A": FinishStroke(closed: false); return true;
             case "R": FinishStroke(closed: true); return true;
             case "W": StampStroke(); return true;
+            case "6": ArcKeyPress(); return true;
             case "Q": CancelLiveStroke(); return true;
             case "Escape": CancelLiveStroke(); return true;
             case "Backspace": EraseLastLivePoint(); return true;
@@ -685,9 +1167,9 @@ public partial class DocumentPage : ContentPage
                 // Erase Last Live Point); otherwise it is Undo, as the
                 // Keyboard Panel's Z key is captioned.
                 if (_livePoints.Count > 0) EraseLastLivePoint();
-                else _document.Undo();
+                else { _document.Undo(); ResetEditState(); }
                 return true;
-            case "X": _document.Redo(); return true;
+            case "X": _document.Redo(); ResetEditState(); return true;
             default: return false;
         }
     }
@@ -712,6 +1194,34 @@ public partial class DocumentPage : ContentPage
 
     private void DepositPoint(DocPointKind kind, DocBow? bow = null)
     {
+        // Depositing while a stroke is selected starts drawing and
+        // drops the selection (the modes never mix).
+        if (_mode == EditMode.Selected)
+            ResetEditState();
+        // NibGlider's arc rule (PathDrawingSession.commit): while an
+        // arc's end is pending, any point key completes the arc — the
+        // deposit becomes the arc's end point, whatever kind was
+        // pressed.
+        if (_arcStage == ArcStage.End)
+        {
+            AddLivePoint(DocPointKind.ArcByThreeP2);
+            _arcStage = ArcStage.None;
+            _arcOwnPoints = 0;
+            return;
+        }
+        // A point key while the through point is pending abandons the
+        // pending arc (its start stays as the plain point it already
+        // is) and deposits normally.
+        if (_arcStage == ArcStage.Through)
+        {
+            _arcStage = ArcStage.None;
+            _arcOwnPoints = 0;
+        }
+        AddLivePoint(kind, bow);
+    }
+
+    private void AddLivePoint(DocPointKind kind, DocBow? bow = null)
+    {
         var ms = MarkerSettings.Current;
         var ds = DrawingSettings.Current;
         _livePoints.Add(new DocPoint
@@ -726,12 +1236,72 @@ public partial class DocumentPage : ContentPage
             RoundedCornerSegmentLength = ds.CornerLength,
             Bow = bow,
         });
-        PaperCanvas.InvalidateSurface();
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    // FM's Arc By Three Points key (6), in this port's deposit model.
+    // From an empty stroke: press 1 deposits the start as a hard
+    // corner, press 2 the through point, press 3 the end. With points
+    // already down, the last point is the start, so two presses
+    // complete an arc — FM's own description of the key.
+    private void ArcKeyPress()
+    {
+        if (_mode == EditMode.Selected)
+            ResetEditState();
+        switch (_arcStage)
+        {
+            case ArcStage.End:
+                AddLivePoint(DocPointKind.ArcByThreeP2);
+                _arcStage = ArcStage.None;
+                _arcOwnPoints = 0;
+                break;
+            case ArcStage.Through:
+                AddLivePoint(DocPointKind.ArcByThreeP1);
+                _arcStage = ArcStage.End;
+                _arcOwnPoints++;
+                break;
+            default:
+                if (_livePoints.Count == 0)
+                {
+                    AddLivePoint(DocPointKind.HardCorner);
+                    _arcOwnPoints = 1;
+                    _arcStage = ArcStage.Through;
+                }
+                else
+                {
+                    AddLivePoint(DocPointKind.ArcByThreeP1);
+                    _arcOwnPoints = 1;
+                    _arcStage = ArcStage.End;
+                }
+                break;
+        }
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    // Cancelling an arc sequence removes exactly the points the
+    // sequence itself deposited — never the rest of the live stroke.
+    private void CancelArcSequence()
+    {
+        if (_arcStage == ArcStage.None)
+            return;
+        var remove = Math.Min(_arcOwnPoints, _livePoints.Count);
+        if (remove > 0)
+            _livePoints.RemoveRange(_livePoints.Count - remove, remove);
+        _arcStage = ArcStage.None;
+        _arcOwnPoints = 0;
+        _liveStrokeCache = null;
+        InvalidateCanvas();
         UpdateStatus();
     }
 
     private void FinishStroke(bool closed)
     {
+        // An unfinished arc never commits: its own points are dropped
+        // first (an unpaired arcByThreeP1 cannot be resolved).
+        if (_arcStage != ArcStage.None)
+            CancelArcSequence();
         if (_livePoints.Count == 0)
             return;
         var ms = MarkerSettings.Current;
@@ -757,17 +1327,24 @@ public partial class DocumentPage : ContentPage
         var last = _livePoints[^1].Clone();
         FinishStroke(closed: false);
         _livePoints.Add(last);
-        PaperCanvas.InvalidateSurface();
+        InvalidateCanvas();
         UpdateStatus();
     }
 
     private void CancelLiveStroke()
     {
+        // With an arc sequence open, Q/Escape cancels only the arc's
+        // own points; a second press quits the stroke itself.
+        if (_arcStage != ArcStage.None)
+        {
+            CancelArcSequence();
+            return;
+        }
         if (_livePoints.Count == 0)
             return;
         _livePoints.Clear();
         _liveStrokeCache = null;
-        PaperCanvas.InvalidateSurface();
+        InvalidateCanvas();
         UpdateStatus();
     }
 
@@ -775,9 +1352,24 @@ public partial class DocumentPage : ContentPage
     {
         if (_livePoints.Count == 0)
             return;
+        var removed = _livePoints[^1];
         _livePoints.RemoveAt(_livePoints.Count - 1);
+        if (_arcStage != ArcStage.None)
+        {
+            // Erasing inside an open sequence removes one of its own
+            // points; the sequence is abandoned (NibGlider's rule).
+            _arcStage = ArcStage.None;
+            _arcOwnPoints = 0;
+        }
+        else if (removed.Kind == DocPointKind.ArcByThreeP2 &&
+                 _livePoints.Count > 0 &&
+                 _livePoints[^1].Kind == DocPointKind.ArcByThreeP1)
+        {
+            // Never leave an unpaired through point behind.
+            _livePoints[^1].Kind = DocPointKind.BSpline;
+        }
         _liveStrokeCache = null;
-        PaperCanvas.InvalidateSurface();
+        InvalidateCanvas();
         UpdateStatus();
     }
 
@@ -862,6 +1454,9 @@ public partial class DocumentPage : ContentPage
             var loaded = FmkrFile.Load(path);
             _livePoints.Clear();
             _liveStrokeCache = null;
+            _arcStage = ArcStage.None;
+            _arcOwnPoints = 0;
+            ResetEditState();
             _currentFilePath = path;
             _document.ReplaceAll(loaded.Layers, loaded.ActiveLayerIndex);
             _lastSetting = $"Opened {Path.GetFileName(path)}";
@@ -896,17 +1491,20 @@ public partial class DocumentPage : ContentPage
             nameof(DrawingSettings.CornerLength) => $"{settings.CornerLength:0} pt",
             nameof(DrawingSettings.CornerRoundingType) => settings.CornerRoundingType,
             nameof(DrawingSettings.VanishingPointCount) => $"{settings.VanishingPointCount}",
+            nameof(DrawingSettings.ShowRulers) => settings.ShowRulers ? "show" : "hide",
             _ => "changed",
         };
         Dispatcher.Dispatch(() =>
         {
             _lastSetting = $"{e.PropertyName} {value}";
+            if (e.PropertyName == nameof(DrawingSettings.ShowRulers))
+                ApplyRulerVisibility();
             if (e.PropertyName is nameof(DrawingSettings.GridSpacing)
                 or nameof(DrawingSettings.ShowGrid)
                 or nameof(DrawingSettings.GridColor)
                 or nameof(DrawingSettings.DocumentBackground))
             {
-                PaperCanvas.InvalidateSurface();
+                InvalidateCanvas();
             }
             UpdateStatus();
         });
@@ -947,7 +1545,7 @@ public partial class DocumentPage : ContentPage
                 or nameof(MarkerSettings.AzimuthDegrees)
                 or nameof(MarkerSettings.InkColor))
             {
-                PaperCanvas.InvalidateSurface();
+                InvalidateCanvas();
             }
             UpdateStatus();
         });
@@ -976,6 +1574,23 @@ public partial class DocumentPage : ContentPage
         return color.ToArgbHex();
     }
 
+    private string SelectionText()
+    {
+        var stroke = SelectedStroke;
+        if (stroke is null)
+            return "none";
+        var text = $"Stroke {_selStroke + 1} · {_document.Layers[_selLayer].Name} · " +
+                   $"{stroke.Points.Count} points";
+        return _mode switch
+        {
+            EditMode.PointEditing when _selPoint >= 0 && _selPoint < stroke.Points.Count =>
+                $"{text} · Point {_selPoint + 1}/{stroke.Points.Count} " +
+                $"{stroke.Points[_selPoint].TypeString}",
+            EditMode.Carrying => $"{text} · Carrying",
+            _ => text,
+        };
+    }
+
     private void UpdateStatus()
     {
         var settings = DrawingSettings.Current;
@@ -984,7 +1599,9 @@ public partial class DocumentPage : ContentPage
             $"Step: {CursorStep:0} · Zoom: {_magnification * 100:0}% · " +
             $"Grid: {settings.GridSpacing:0} pt · " +
             $"Points: {_livePoints.Count} · Strokes: {_document.StrokeCount} · " +
-            $"Selection: none · Layer: {_activeLayer}" +
+            $"Selection: {SelectionText()} · Layer: {_activeLayer}" +
+            (_arcStage == ArcStage.Through ? " · Arc: through point next" :
+             _arcStage == ArcStage.End ? " · Arc: end point next" : "") +
             (string.IsNullOrEmpty(_lastSetting) ? "" : $" · Set: {_lastSetting}");
     }
 
@@ -1114,6 +1731,15 @@ public partial class DocumentPage : ContentPage
         if (_livePoints.Count > 0)
             DrawStroke(canvas, LiveStroke(), live: true);
 
+        // The selection, over the committed strokes: outline traced,
+        // bounding box dashed, points marked (fifth pass).
+        if (SelectedStroke is { } selectedStroke &&
+            _selLayer >= 0 && _selLayer < _document.Layers.Count &&
+            !_document.Layers[_selLayer].IsHidden)
+        {
+            DrawSelectionOverlay(canvas, selectedStroke);
+        }
+
         // Marker tip outline at the cursor (Marker Settings): the
         // tip's width, height (width x height %), shape and azimuth,
         // stroked in the current ink colour. Azimuth rotates the tip
@@ -1169,10 +1795,67 @@ public partial class DocumentPage : ContentPage
         canvas.Restore();
     }
 
+    private void DrawSelectionOverlay(SKCanvas canvas, DocStroke stroke)
+    {
+        var accent = new SKColor(10, 132, 255);
+        try
+        {
+            var outline = stroke.OutlinePath();
+            if (!outline.IsEmpty)
+            {
+                using var edge = new SKPaint
+                {
+                    Color = accent, IsStroke = true, IsAntialias = true,
+                    StrokeWidth = 2f / (float)_magnification,
+                };
+                canvas.DrawPath(outline, edge);
+                var b = outline.Bounds;
+                using var box = new SKPaint
+                {
+                    Color = accent.WithAlpha(140), IsStroke = true, IsAntialias = true,
+                    StrokeWidth = 1f / (float)_magnification,
+                    PathEffect = SKPathEffect.CreateDash(
+                        new[] { 6f / (float)_magnification, 4f / (float)_magnification }, 0),
+                };
+                canvas.DrawRect(b.Left - 4, b.Top - 4, b.Width + 8, b.Height + 8, box);
+            }
+        }
+        catch
+        {
+            // A stroke that cannot resolve still gets its point markers.
+        }
+        using var dotFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
+        using var dotEdge = new SKPaint
+        {
+            Color = accent, IsStroke = true, IsAntialias = true,
+            StrokeWidth = 1.4f / (float)_magnification,
+        };
+        for (var i = 0; i < stroke.Points.Count; i++)
+        {
+            var p = stroke.Points[i];
+            var current = _mode == EditMode.PointEditing && i == _selPoint;
+            var r = current ? 6f : 3.5f;
+            if (current)
+            {
+                using var curFill = new SKPaint
+                {
+                    Color = new SKColor(255, 149, 0), IsAntialias = true,
+                };
+                canvas.DrawCircle((float)p.X, (float)p.Y, r, curFill);
+            }
+            else
+            {
+                canvas.DrawCircle((float)p.X, (float)p.Y, r, dotFill);
+            }
+            canvas.DrawCircle((float)p.X, (float)p.Y, r, dotEdge);
+        }
+    }
+
     private DocStroke LiveStroke()
     {
         if (_liveStrokeCache is not null &&
-            _liveStrokeCache.Points.Count == _livePoints.Count)
+            _liveStrokeCache.Points.Count == _livePoints.Count &&
+            _arcStage != ArcStage.End)
             return _liveStrokeCache;
         var ms = MarkerSettings.Current;
         var stroke = new DocStroke
@@ -1182,6 +1865,21 @@ public partial class DocumentPage : ContentPage
             RepresentationMode = ms.RepresentationMode,
         };
         stroke.Points.AddRange(_livePoints.Select(p => p.Clone()));
+        if (_arcStage == ArcStage.End)
+        {
+            // Live preview of the pending arc end at the cursor: the
+            // arc and its sweep resolve through the cursor position
+            // until the end point is deposited.
+            stroke.Points.Add(new DocPoint
+            {
+                X = _cursor.X,
+                Y = _cursor.Y,
+                Kind = DocPointKind.ArcByThreeP2,
+                AzimuthRad = ms.AzimuthDegrees * Math.PI / 180.0,
+                BrushWidth = ms.BrushWidth,
+                BrushHeight = ms.TipHeight,
+            });
+        }
         _liveStrokeCache = stroke;
         return stroke;
     }
@@ -1265,6 +1963,12 @@ public partial class DocumentPage : ContentPage
             spinePath.MoveTo((float)_livePoints[0].X, (float)_livePoints[0].Y);
             foreach (var p in _livePoints.Skip(1))
                 spinePath.LineTo((float)p.X, (float)p.Y);
+            if (_arcStage == ArcStage.Through)
+            {
+                // The arc's through point is still pending: a guide
+                // segment runs from the arc's start to the cursor.
+                spinePath.LineTo(_cursor.X, _cursor.Y);
+            }
             canvas.DrawPath(spinePath, spinePaint);
             using var dotFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
             using var dotEdge = new SKPaint
@@ -1277,6 +1981,140 @@ public partial class DocumentPage : ContentPage
                 canvas.DrawCircle((float)p.X, (float)p.Y, 3.5f, dotFill);
                 canvas.DrawCircle((float)p.X, (float)p.Y, 3.5f, dotEdge);
             }
+        }
+    }
+
+    // ---------- rulers (fifth pass) ----------
+
+    private void InvalidateCanvas()
+    {
+        PaperCanvas.InvalidateSurface();
+        TopRulerCanvas?.InvalidateSurface();
+        LeftRulerCanvas?.InvalidateSurface();
+    }
+
+    private void ApplyRulerVisibility()
+    {
+        if (RulerGrid is null)
+            return;
+        var show = DrawingSettings.Current.ShowRulers;
+        RulerGrid.RowDefinitions[0].Height = show ? new GridLength(28) : new GridLength(0);
+        RulerGrid.ColumnDefinitions[0].Width = show ? new GridLength(28) : new GridLength(0);
+    }
+
+    // The tick interval is the first step whose on-screen pitch is at
+    // least 50 px, so the labels stay readable at every magnification
+    // (50 pt at 100%, 25 pt at 400%, 200 pt at 25%).
+    private static readonly double[] RulerSteps = { 10, 25, 50, 100, 200, 500, 1000 };
+
+    private double RulerStep()
+    {
+        foreach (var step in RulerSteps)
+            if (step * _magnification >= 50)
+                return step;
+        return 1000;
+    }
+
+    private void OnPaintTopRuler(object sender, SKPaintSurfaceEventArgs e)
+    {
+        var canvas = e.Surface.Canvas;
+        var width = e.Info.Width;
+        var height = e.Info.Height;
+        canvas.Clear(new SKColor(44, 44, 46));
+        var step = RulerStep();
+        using var tick = new SKPaint
+        {
+            Color = new SKColor(150, 150, 155), StrokeWidth = 1, IsStroke = true,
+        };
+        using var font = new SKFont(SKTypeface.Default, 9);
+        using var text = new SKPaint
+        {
+            Color = new SKColor(200, 200, 205), IsAntialias = true,
+        };
+        for (var v = 0.0; ; v += step)
+        {
+            var x = (float)(v * _magnification);
+            if (x > width)
+                break;
+            canvas.DrawLine(x, height - 7, x, height, tick);
+            canvas.DrawText($"{v:0}", x + 2, 10, font, text);
+            var minor = step / 5;
+            for (var m = 1; m < 5; m++)
+            {
+                var mx = (float)((v + minor * m) * _magnification);
+                if (mx > width)
+                    break;
+                canvas.DrawLine(mx, height - 4, mx, height, tick);
+            }
+        }
+        using var edge = new SKPaint { Color = new SKColor(90, 90, 95), StrokeWidth = 1 };
+        canvas.DrawLine(0, height - 0.5f, width, height - 0.5f, edge);
+        // The cursor's document position, marked on the ruler.
+        var cx = (float)(_cursor.X * _magnification);
+        if (cx >= 0 && cx <= width)
+        {
+            using var marker = new SKPaint
+            {
+                Color = new SKColor(10, 132, 255), IsAntialias = true,
+            };
+            using var path = new SKPath();
+            path.MoveTo(cx - 4, height - 9);
+            path.LineTo(cx + 4, height - 9);
+            path.LineTo(cx, height - 1);
+            path.Close();
+            canvas.DrawPath(path, marker);
+        }
+    }
+
+    private void OnPaintLeftRuler(object sender, SKPaintSurfaceEventArgs e)
+    {
+        var canvas = e.Surface.Canvas;
+        var width = e.Info.Width;
+        var height = e.Info.Height;
+        canvas.Clear(new SKColor(44, 44, 46));
+        var step = RulerStep();
+        using var tick = new SKPaint
+        {
+            Color = new SKColor(150, 150, 155), StrokeWidth = 1, IsStroke = true,
+        };
+        using var font = new SKFont(SKTypeface.Default, 9);
+        using var text = new SKPaint
+        {
+            Color = new SKColor(200, 200, 205), IsAntialias = true,
+        };
+        for (var v = 0.0; ; v += step)
+        {
+            var y = (float)(v * _magnification);
+            if (y > height)
+                break;
+            canvas.DrawLine(width - 7, y, width, y, tick);
+            var label = $"{v:0}";
+            var labelWidth = font.MeasureText(label, text);
+            canvas.DrawText(label, width - 9 - labelWidth, y + 11, font, text);
+            var minor = step / 5;
+            for (var m = 1; m < 5; m++)
+            {
+                var my = (float)((v + minor * m) * _magnification);
+                if (my > height)
+                    break;
+                canvas.DrawLine(width - 4, my, width, my, tick);
+            }
+        }
+        using var edge = new SKPaint { Color = new SKColor(90, 90, 95), StrokeWidth = 1 };
+        canvas.DrawLine(width - 0.5f, 0, width - 0.5f, height, edge);
+        var cy = (float)(_cursor.Y * _magnification);
+        if (cy >= 0 && cy <= height)
+        {
+            using var marker = new SKPaint
+            {
+                Color = new SKColor(10, 132, 255), IsAntialias = true,
+            };
+            using var path = new SKPath();
+            path.MoveTo(width - 9, cy - 4);
+            path.LineTo(width - 9, cy + 4);
+            path.LineTo(width - 1, cy);
+            path.Close();
+            canvas.DrawPath(path, marker);
         }
     }
 

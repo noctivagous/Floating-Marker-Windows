@@ -103,6 +103,16 @@ public sealed class DocStroke
     private SKPath? _outlineCache;
     private List<Vec2>? _spineCache;
 
+    // Editing (fifth pass) mutates a committed stroke's points in
+    // place; the resolved spine and swept outline are cached, so every
+    // mutation must invalidate them or the stroke would keep rendering
+    // its pre-edit geometry.
+    public void Invalidate()
+    {
+        _outlineCache = null;
+        _spineCache = null;
+    }
+
     public DocStroke Clone()
     {
         var clone = new DocStroke
@@ -345,6 +355,35 @@ public sealed class FmDocument
 
     private (List<DocLayer>, int) Snapshot() =>
         (Layers.Select(l => l.Clone()).ToList(), ActiveLayerIndex);
+
+    // Editing operations (fifth pass) record one undo step, then
+    // mutate the model directly and call NotifyChanged. A contiguous
+    // gesture (a carry, a run of point moves) pushes once at its
+    // start; the page tracks that.
+    public void PushUndoSnapshot()
+    {
+        _undo.Push(Snapshot());
+        _redo.Clear();
+    }
+
+    public void NotifyChanged() => Changed?.Invoke();
+
+    public void RemoveStrokeAt(int layerIndex, int strokeIndex)
+    {
+        if (layerIndex < 0 || layerIndex >= Layers.Count) return;
+        var strokes = Layers[layerIndex].Strokes;
+        if (strokeIndex < 0 || strokeIndex >= strokes.Count) return;
+        strokes.RemoveAt(strokeIndex);
+        Changed?.Invoke();
+    }
+
+    public void InsertStrokeAt(int layerIndex, int strokeIndex, DocStroke stroke)
+    {
+        if (layerIndex < 0 || layerIndex >= Layers.Count) return;
+        var strokes = Layers[layerIndex].Strokes;
+        strokes.Insert(Math.Clamp(strokeIndex, 0, strokes.Count), stroke);
+        Changed?.Invoke();
+    }
 
     public void CommitStroke(DocStroke stroke)
     {

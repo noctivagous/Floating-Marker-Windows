@@ -144,6 +144,12 @@ public sealed class DrawingSettings : INotifyPropertyChanged
 
     public Color DocumentBackground { get => _documentBackground; set => Set(ref _documentBackground, value); }
 
+    // Rulers are a Windows-port addition (FM never had them; the user
+    // authorised filling that gap). Default on.
+    private bool _showRulers = true;
+
+    public bool ShowRulers { get => _showRulers; set => Set(ref _showRulers, value); }
+
     // ---- Noising of Lines (FM: NOISING OF LINES:) ----
     private bool _noisingOn;                       // on/off segmented
     private string _noiseTarget = "exterior";      // segmented exterior / spline

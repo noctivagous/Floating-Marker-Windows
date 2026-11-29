@@ -395,6 +395,31 @@ Check("a single sample is a dab: the tip's own outline", () =>
     Near(bounds.MidX, 50, 0.6, "dab centred on the point");
 });
 
+Check("arc deposit triple resolves on its circle and re-resolves after a point move", () =>
+{
+    // The fifth-pass deposit gesture builds exactly this record: a
+    // hard-corner start (the previous point), an arcByThreeStart
+    // (through), an arcByThreeEnd. Circle through (0,0), (50,40),
+    // (100,0): centre (50,-11.25), radius 51.25 (hand-derived:
+    // bisector x=50 meets 50(x-25)+40(y-20)=0 at y=-11.25).
+    CompositePath GestureArc(double throughY) => PathOf(false,
+        Pt("p1", 0, 0, PointKind.HardCorner),
+        Pt("p2", 50, throughY, PointKind.ArcByThreeStart, SegmentKind.Arc),
+        Pt("p3", 100, 0, PointKind.ArcByThreeEnd, SegmentKind.Line));
+    var geometry = CompositeExpansion.ResolveCompositePath(GestureArc(40));
+    Distinct(geometry, false);
+    Assert(geometry[0] == new Vec2(0, 0), "arc starts at the start point");
+    foreach (var p in geometry)
+        Assert(Math.Abs(Vec2.Distance(p, new Vec2(50, -11.25)) - 51.25) < 1,
+            $"on the gesture arc's circle: {p.X},{p.Y}");
+    // Point editing moves the through point; the same record
+    // re-resolves onto the mirrored circle (centre (50,11.25)).
+    var moved = CompositeExpansion.ResolveCompositePath(GestureArc(-40));
+    foreach (var p in moved)
+        Assert(Math.Abs(Vec2.Distance(p, new Vec2(50, 11.25)) - 51.25) < 1,
+            $"on the moved arc's circle: {p.X},{p.Y}");
+});
+
 Console.WriteLine($"TESTS: {passed + failed} run, {passed} passed, {failed} failed");
 if (failures.Count > 0)
 {

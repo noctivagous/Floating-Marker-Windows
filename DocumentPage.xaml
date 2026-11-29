@@ -18,7 +18,36 @@
 
         <Grid x:Name="CanvasHost" Grid.Row="1" BackgroundColor="#3A3A3C"
              >
-            <skia:SKCanvasView x:Name="PaperCanvas" PaintSurface="OnPaintSurface" />
+            <!-- Rulers (fifth pass; FM never had them — a gap the port
+                 fills). The paper canvas sits inside the ruler frame;
+                 document coordinates are relative to the canvas itself,
+                 so the drawing code is untouched. The ruler bands are
+                 Borders carrying AutomationIds + semantic descriptions
+                 so the layout harness can measure them (a bare
+                 SKCanvasView does not surface in UI Automation). -->
+            <Grid x:Name="RulerGrid" RowDefinitions="28,*" ColumnDefinitions="28,*">
+                <Border x:Name="RulerCorner" AutomationId="RulerCorner"
+                        Grid.Row="0" Grid.Column="0" BackgroundColor="#262628"
+                        SemanticProperties.Description="Ruler corner">
+                    <Label Text="pt" TextColor="#8A8A8E" FontSize="8"
+                           HorizontalOptions="Center" VerticalOptions="Center" />
+                </Border>
+                <Border x:Name="TopRulerBorder" AutomationId="TopRuler"
+                        Grid.Row="0" Grid.Column="1" BackgroundColor="#2C2C2E"
+                        SemanticProperties.Description="Top ruler">
+                    <skia:SKCanvasView x:Name="TopRulerCanvas" PaintSurface="OnPaintTopRuler" />
+                </Border>
+                <Border x:Name="LeftRulerBorder" AutomationId="LeftRuler"
+                        Grid.Row="1" Grid.Column="0" BackgroundColor="#2C2C2E"
+                        SemanticProperties.Description="Left ruler">
+                    <skia:SKCanvasView x:Name="LeftRulerCanvas" PaintSurface="OnPaintLeftRuler" />
+                </Border>
+                <Border x:Name="PaperCanvasWrap" AutomationId="PaperCanvasWrap"
+                        Grid.Row="1" Grid.Column="1" BackgroundColor="#3A3A3C"
+                        SemanticProperties.Description="Paper canvas">
+                    <skia:SKCanvasView x:Name="PaperCanvas" PaintSurface="OnPaintSurface" />
+                </Border>
+            </Grid>
 
             <!-- Interior drawers: overlays inside the document window, not
                  separate windows. -->
