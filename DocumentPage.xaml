@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:skia="clr-namespace:SkiaSharp.Views.Maui.Controls;assembly=SkiaSharp.Views.Maui.Controls"
+             x:Class="FloatingMarkerWindows.DocumentPage"
+             Title="Untitled — Floating Marker">
+    <Grid RowDefinitions="46,*" BackgroundColor="#262628">
+        <!-- In-window titlebar band: FM places live status at the left of
+             the Mac titlebar and drawer controls at the right. -->
+        <Grid x:Name="TitlebarBand" Grid.Row="0" ColumnDefinitions="*,Auto"
+              BackgroundColor="#323234" Padding="10,5">
+            <Label x:Name="StatusLabel" AutomationId="StatusReadout"
+                   VerticalOptions="Center" TextColor="#F2F2F2" FontSize="13"
+                   LineBreakMode="TailTruncation" />
+            <HorizontalStackLayout x:Name="ChipBar" Grid.Column="1"
+                                   Spacing="6" VerticalOptions="Center" />
+        </Grid>
+
+        <Grid x:Name="CanvasHost" Grid.Row="1" BackgroundColor="#3A3A3C"
+             >
+            <skia:SKCanvasView x:Name="PaperCanvas" PaintSurface="OnPaintSurface" />
+
+            <!-- Interior drawers: overlays inside the document window, not
+                 separate windows. -->
+            <Border x:Name="InkTrayDrawer" AutomationId="InkTrayDrawer"
+                    HorizontalOptions="Fill" VerticalOptions="Start"
+                    HeightRequest="104" Margin="8,8,8,0" Padding="10,7"
+                    BackgroundColor="#2C2C2E" Stroke="#5A5A5E" StrokeThickness="1"
+                   >
+                <VerticalStackLayout Spacing="6">
+                    <Label Text="Ink Tray" TextColor="White" FontSize="14" FontAttributes="Bold" />
+                    <HorizontalStackLayout x:Name="InkSwatches" Spacing="7" />
+                    <Label x:Name="InkTrayDetail" TextColor="#CCCCCC" FontSize="12"
+                           Text="Black ink · Rectangle marker" />
+                </VerticalStackLayout>
+            </Border>
+
+            <Border x:Name="LayersDrawer" AutomationId="LayersDrawer"
+                    HorizontalOptions="End" VerticalOptions="Start"
+                    WidthRequest="292" HeightRequest="252" Margin="0,8,8,0" Padding="10"
+                    BackgroundColor="#2C2C2E" Stroke="#5A5A5E" StrokeThickness="1"
+                   >
+                <VerticalStackLayout Spacing="7">
+                    <Label Text="Layers" TextColor="White" FontSize="14" FontAttributes="Bold" />
+                    <VerticalStackLayout x:Name="LayerRows" Spacing="5" />
+                </VerticalStackLayout>
+            </Border>
+
+            <Border x:Name="KeyboardDrawer" AutomationId="KeyboardDrawer"
+                    HorizontalOptions="Fill" VerticalOptions="End"
+                    HeightRequest="196" Margin="8,0,8,8" Padding="8,6"
+                    BackgroundColor="#242426" Stroke="#5A5A5E" StrokeThickness="1"
+                   >
+                <Grid x:Name="KeyboardPanelHost" ColumnDefinitions="Auto,12,Auto"
+                      HorizontalOptions="Center" />
+            </Border>
+
+            <Border x:Name="MagnificationMenu" AutomationId="MagnificationMenu"
+                    HorizontalOptions="End" VerticalOptions="Start"
+                    WidthRequest="112" Margin="0,8,8,0" Padding="5"
+                    BackgroundColor="#2C2C2E" Stroke="#6A6A6E" StrokeThickness="1"
+                    IsVisible="False">
+                <VerticalStackLayout x:Name="MagnificationOptions" Spacing="3" />
+            </Border>
+        </Grid>
+    </Grid>
+</ContentPage>

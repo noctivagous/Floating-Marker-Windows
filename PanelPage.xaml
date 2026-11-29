@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="FloatingMarkerWindows.PanelPage">
+    <VerticalStackLayout Padding="12" Spacing="6" BackgroundColor="#2C2C2E">
+        <Label x:Name="PanelName" FontSize="16" FontAttributes="Bold" TextColor="White" />
+        <Label x:Name="PanelPurpose" FontSize="13" TextColor="#CCCCCC" />
+    </VerticalStackLayout>
+</ContentPage>
