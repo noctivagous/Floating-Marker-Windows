@@ -14,13 +14,17 @@ namespace FloatingMarkerWindows;
 // drawers are overlays in this window, following FMInteriorPanel's role in
 // the Mac app; Marker Settings and Drawing Settings remain free windows.
 //
-// Key-click mapping used here (FM titlebar hints -> Windows):
-//   Ink Tray:  K     (FM chip: "Ink Tray · K")
-//   Layers:    L     (FM chip: "Layers · L")
+// Drawer key mapping (user direction, 2026-11-30 — J/K/L are the
+// drawer keys):
+//   Ink Tray:  J     (chip: "Ink Tray · J")
+//   Keyboard:  K     (chip: "Keyboard · K"; Ctrl+K also works —
+//                     FM's Command+K, kept as an alias)
+//   Layers:    L     (chip: "Layers · L")
 //   Shading:   Ctrl+H (FM chip: "Shading · ^H")
-//   Keyboard:  Ctrl+K (FM uses Command+K; Windows uses Ctrl+K)
-// K and L keep those FM drawer bindings, so cursor movement is the arrow
-// keys plus H (left) and J (down); K/L are not also HJKL movement keys.
+// This supersedes the port's earlier K = Ink binding. J's old jobs
+// move: Shape in Quad (FM's J) is on Shift+J, and the J cursor-down
+// alias is retired — cursor movement is the arrow keys plus H
+// (left); J/K/L are not HJKL movement keys.
 //
 // Drawing keys (fourth pass), from FM's Keyboard Panel definitions and
 // LineWorkInteractionEntity's key presses. FM's scheme: a point key
@@ -498,6 +502,15 @@ public partial class DocumentPage : ContentPage
         BuildLayers();
         BuildMagnificationOptions();
         BuildKeyboardPanel();
+        // Stage 2: the interior drawers slide (Drawer component).
+        // Extents park each drawer just past its host edge; the
+        // CanvasHost clips, so a parked drawer is inside the clip.
+        _inkDrawer = new ShellParts.Drawer(InkTrayDrawer, ShellParts.DrawerEdge.Top,
+            InkTrayHeight + 8, _inkOpen);
+        _layersDrawer = new ShellParts.Drawer(LayersDrawer, ShellParts.DrawerEdge.Right,
+            LayersWidth + 8, _layersOpen);
+        _keyboardDrawer = new ShellParts.Drawer(KeyboardDrawer, ShellParts.DrawerEdge.Bottom,
+            KeyboardHeight, _keyboardOpen);
         UpdateStatus();
         DrawingSettings.Current.PropertyChanged += OnDrawingSettingsChanged;
         MarkerSettings.Current.PropertyChanged += OnMarkerSettingsChanged;
@@ -627,7 +640,9 @@ public partial class DocumentPage : ContentPage
         AddChip("Open", "OpenChip", () => _ = OpenDocumentAsync());
         AddChip("Save", "SaveChip", () => _ = SaveDocumentAsync());
         AddChip("Save As", "SaveAsChip", () => _ = SaveDocumentAsAsync());
-        AddChip("Ink Tray · K", "InkTrayChip",
+        AddChip("Ink Tray · J", "InkTrayChip",
+            () => HandleKeyClick(new KeyStroke("J", false, false), KeySource.Control, false));
+        AddChip("Keyboard · K", "KeyboardChip",
             () => HandleKeyClick(new KeyStroke("K", false, false), KeySource.Control, false));
         AddChip("Layers · L", "LayersChip",
             () => HandleKeyClick(new KeyStroke("L", false, false), KeySource.Control, false));
@@ -695,6 +710,7 @@ public partial class DocumentPage : ContentPage
     private void RefreshChipStates()
     {
         SetChipState("InkTrayChip", _inkOpen);
+        SetChipState("KeyboardChip", _keyboardOpen);
         SetChipState("LayersChip", _layersOpen);
         SetChipState("ShadingChip", _shadingOn);
     }
@@ -1312,8 +1328,8 @@ public partial class DocumentPage : ContentPage
                 new FmKey("A", "End"), new FmKey("S", "Smoothed Points"),
                 new FmKey("D", "Rounded Corner"), new FmKey("F", "B-Spline"),
                 new FmKey("G", "Hard Corner"), new FmKey("H", "Fill Mode Toggle"),
-                new FmKey("J", "Shape in Quad"), new FmKey("K", "Grid Color Picker Toggle"),
-                new FmKey("L", "Grid Color Picker Toggle"),
+                new FmKey("J", "Ink Settings"), new FmKey("K", "Keyboard Panel"),
+                new FmKey("L", "Layers Panel"),
             },
             new[]
             {
@@ -1363,6 +1379,15 @@ public partial class DocumentPage : ContentPage
         AddNavKey(nav, "Control", "Ctrl", 2, 0);
         AddNavKey(nav, "Shift", "Shift", 2, 1);
         AddNavKey(nav, "Escape", "Esc", 2, 2);
+        // Stage 2: the placement key (top-left nav cell) flips the
+        // Keyboard Panel between its interior drawer and the
+        // exterior drawer under the window. Its label names the
+        // current placement: INT / EXT.
+        _placementKey = CreateKey("##placement", null, 52, "INT");
+        nav.Add(_placementKey, 0, 0);
+        if (_placementKey.Content is VerticalStackLayout placementStack &&
+            placementStack.Children.FirstOrDefault() is Label placementLabel)
+            _placementKeyLabel = placementLabel;
         KeyboardPanelHost.Add(nav, 2, 0);
     }
 
@@ -1432,6 +1457,11 @@ public partial class DocumentPage : ContentPage
 
     private void OnScreenKeyTap(string identity)
     {
+        if (identity == "##placement")
+        {
+            ToggleKeyboardPlacement();
+            return;
+        }
         if (identity == "Control")
         {
             _onScreenControlLatch = !_onScreenControlLatch;
@@ -1723,6 +1753,21 @@ public partial class DocumentPage : ContentPage
             DrawingSettings.Current.ShowGrid =
                 !DrawingSettings.Current.ShowGrid;
         }
+        else if (!stroke.Control && !stroke.Shift && !stroke.Alt && identity == "J")
+        {
+            // J = Ink Tray (user key mapping, 2026-11-30: the
+            // drawer keys are J/K/L). Placed before the drawing
+            // dispatch: J no longer starts Shape in Quad.
+            ToggleInkDrawer();
+        }
+        else if (!stroke.Control && stroke.Shift && !stroke.Alt && identity == "J")
+        {
+            // Shift+J = Shape in Quad (FM's J, kept one modifier
+            // away by the remap above).
+            var binding = BindingFor("J");
+            if (binding?.Role == KeyRole.Shape)
+                ShapeKeyPress(binding.Value.Shape);
+        }
         else if (!stroke.Control && !stroke.Shift && TryDrawingKey(identity))
         {
             // Handled by the drawing dispatch (deposit / finish /
@@ -1735,7 +1780,8 @@ public partial class DocumentPage : ContentPage
         }
         else if (!stroke.Control && identity == "K")
         {
-            ToggleInkDrawer();
+            // K = Keyboard Panel (user key mapping, 2026-11-30).
+            ToggleKeyboardDrawer();
         }
         else if (!stroke.Control && identity == "L")
         {
@@ -1755,12 +1801,12 @@ public partial class DocumentPage : ContentPage
         "Left" or "H" => (-CursorStep, 0),
         "Right" => (CursorStep, 0),
         "Up" => (0, -CursorStep),
-        "Down" or "J" => (0, CursorStep),
+        "Down" => (0, CursorStep),
         _ => (0, 0),
     };
 
-    // Cursor movement: arrows plus H (left) and J (down); K and L are
-    // FM's drawer keys, not movement keys. While carting, every
+    // Cursor movement: arrows plus H (left); J, K and L are the
+    // drawer keys, not movement keys. While carting, every
     // selected stroke is translated by the cursor's actual (clamped)
     // delta. While the selection rectangle is open, the rectangle's
     // second corner follows the cursor and the selection live-updates
@@ -2786,6 +2832,8 @@ public partial class DocumentPage : ContentPage
     // settings windows — blocks steering at the covered point;
     // (3) BridgeDocPoint accepts the point (inside the canvas,
     // outside the drawer overlays).
+    private int _pollHousekeepingTicks;
+
     private void PollPointer()
     {
         try
@@ -2793,6 +2841,23 @@ public partial class DocumentPage : ContentPage
 #if WINDOWS
             TryInstallCursorManager();
             TryInstallWheelHook();
+            // Housekeeping at ~480 ms: MAUI also drives the
+            // non-client pointer source for its own titlebar and
+            // can overwrite the chrome's regions when other
+            // windows open or close (the exterior keyboard window
+            // does exactly this), with no activation change to
+            // trigger the chrome's own re-assert. Re-asserting on
+            // the poll's cadence — the same pattern the cursor
+            // manager uses for the island cursor — keeps the
+            // caption regions and the exterior drawer's geometry
+            // correct against any clobber source.
+            if (++_pollHousekeepingTicks >= 30)
+            {
+                _pollHousekeepingTicks = 0;
+                _windowChrome?.RefreshRegions();
+                if (_keyboardExterior)
+                    SyncExteriorKeyboard();
+            }
 #endif
             if (_bridgePointer?.BridgeHwnd is not { } bridge ||
                 bridge == IntPtr.Zero)
@@ -4679,50 +4744,206 @@ public partial class DocumentPage : ContentPage
         }
     }
 
-    // ---------- drawer animation ----------
+    // ---------- drawers (stage 2: Drawer component) ----------
+
+    private ShellParts.Drawer? _inkDrawer;
+    private ShellParts.Drawer? _layersDrawer;
+    private ShellParts.Drawer? _keyboardDrawer;
 
     private void ToggleInkDrawer()
     {
         _inkOpen = !_inkOpen;
-        AnimateDrawer(InkTrayDrawer, _inkOpen, InkTrayHeight, horizontal: false);
+        _inkDrawer?.SetOpen(_inkOpen);
         RefreshChipStates();
     }
 
     private void ToggleLayersDrawer()
     {
         _layersOpen = !_layersOpen;
-        AnimateDrawer(LayersDrawer, _layersOpen, LayersWidth, horizontal: true);
+        _layersDrawer?.SetOpen(_layersOpen);
         RefreshChipStates();
     }
 
     private void ToggleKeyboardDrawer()
     {
         _keyboardOpen = !_keyboardOpen;
-        AnimateDrawer(KeyboardDrawer, _keyboardOpen, KeyboardHeight, horizontal: false);
+        if (_keyboardExterior)
+            SetExteriorKeyboardVisible(_keyboardOpen);
+        else
+            _keyboardDrawer?.SetOpen(_keyboardOpen);
         RefreshChipStates();
     }
 
-    private void AnimateDrawer(Border drawer, bool opening, double target, bool horizontal)
+    // ---------- keyboard placement: interior / exterior (stage 2) ----------
+
+    private Border? _placementKey;
+    private Label? _placementKeyLabel;
+    private bool _keyboardExterior;
+    private Window? _keyboardWindow;
+    private Grid? _keyboardPageHost;
+    private ShellParts.WindowChrome? _keyboardChrome;
+
+    // The Keyboard Panel's content (KeyboardPanelHost) is one view
+    // tree with two hosts: the interior drawer (default, the laptop
+    // arrangement) and an exterior drawer — a borderless,
+    // no-activate window hung flush under the document window,
+    // following it. The panel's keys keep working in both hosts
+    // because they are the same views wired to the same funnel;
+    // only the parent changes. This is the app-phase proof of the
+    // layout kit's host-agnostic subtree capability.
+    private void ToggleKeyboardPlacement()
     {
-        if (opening)
-            drawer.IsVisible = true;
-        var start = horizontal ? drawer.WidthRequest : drawer.HeightRequest;
-        if (start < 0)
-            start = opening ? 0 : target;
-        var animation = new Animation(v =>
+#if WINDOWS
+        _keyboardExterior = !_keyboardExterior;
+        if (_placementKeyLabel is not null)
+            _placementKeyLabel.Text = _keyboardExterior ? "EXT" : "INT";
+        if (_keyboardExterior)
         {
-            if (horizontal)
-                drawer.WidthRequest = v;
-            else
-                drawer.HeightRequest = v;
-        }, start, opening ? target : 0);
-        animation.Commit(this, $"drawer-{drawer.AutomationId}-{Guid.NewGuid():N}",
-            16, 110, Easing.CubicOut, (_, _) =>
-            {
-                if (!opening)
-                    drawer.IsVisible = false;
-            });
+            EnsureExteriorKeyboard();
+            KeyboardDrawer.Content = null;
+            _keyboardDrawer?.SetOpen(false, animate: false);
+            if (_keyboardPageHost is not null && KeyboardPanelHost.Parent is null)
+                _keyboardPageHost.Children.Add(KeyboardPanelHost);
+            SyncExteriorKeyboard();
+            SetExteriorKeyboardVisible(_keyboardOpen);
+        }
+        else
+        {
+            SetExteriorKeyboardVisible(false);
+            if (KeyboardPanelHost.Parent is Layout host)
+                host.Children.Remove(KeyboardPanelHost);
+            KeyboardDrawer.Content = KeyboardPanelHost;
+            _keyboardDrawer?.SetOpen(_keyboardOpen, animate: false);
+        }
+#endif
     }
+
+#if WINDOWS
+    private void EnsureExteriorKeyboard()
+    {
+        if (_keyboardWindow is not null)
+            return;
+        _keyboardPageHost = new Grid { BackgroundColor = Color.FromArgb("#262628") };
+        var page = new ContentPage { Content = _keyboardPageHost };
+        var window = new Window(page)
+        {
+            Title = "Keyboard Panel",
+            Width = 900,
+            Height = 210,
+        };
+        _keyboardWindow = window;
+        window.HandlerChanged += (_, _) => OnExteriorKeyboardReady();
+        Application.Current?.OpenWindow(window);
+        // OpenWindow activates the window it opens. The document
+        // window must keep activation: its key handlers are the
+        // app's input funnel, and the exterior drawer is a
+        // no-activate appendage. Hand activation straight back.
+        if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window docNative3)
+            docNative3.Activate();
+        // Follow the document window, and do not outlive it.
+        if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window docNative &&
+            GetAppWindow(docNative) is { } docApp)
+        {
+            docApp.Changed += (_, _) => SyncExteriorKeyboard();
+        }
+        if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window docNativeWindow)
+        {
+            docNativeWindow.Closed += (_, _) =>
+            {
+                if (_keyboardWindow is not null)
+                    Application.Current?.CloseWindow(_keyboardWindow);
+            };
+        }
+    }
+
+    private void OnExteriorKeyboardReady()
+    {
+        try
+        {
+            if (_keyboardWindow?.Handler?.PlatformView is not Microsoft.UI.Xaml.Window native)
+                return;
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(native);
+            // No-activate: clicking the panel's keys must never
+            // take focus from the document window, whose key
+            // handlers are the app's input funnel.
+            const int GwlExStyle = -20;
+            const long WsExNoActivate = 0x08000000;
+            var exStyle = GetWindowLongPtr(hwnd, GwlExStyle).ToInt64();
+            SetWindowLongPtr(hwnd, GwlExStyle, (IntPtr)(exStyle | WsExNoActivate));
+            // Borderless, like the document window: the drawer is
+            // a frame-less appendage, not a titled window.
+            _keyboardChrome ??= ShellParts.WindowChrome.Install(
+                native, () => null, msg => CanvasTipCursor.Log(msg));
+            SyncExteriorKeyboard();
+            SetExteriorKeyboardVisible(_keyboardExterior && _keyboardOpen);
+        }
+        catch
+        {
+            // The exterior drawer is an addition; the interior
+            // drawer remains fully functional without it.
+        }
+    }
+
+    private void SyncExteriorKeyboard()
+    {
+        try
+        {
+            if (_keyboardWindow?.Handler?.PlatformView is not Microsoft.UI.Xaml.Window kbNative ||
+                Window?.Handler?.PlatformView is not Microsoft.UI.Xaml.Window docNative)
+                return;
+            if (GetAppWindow(kbNative) is not { } kb || GetAppWindow(docNative) is not { } doc)
+                return;
+            if (doc.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter &&
+                presenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized)
+            {
+                ShowWindow(WinRT.Interop.WindowNative.GetWindowHandle(kbNative), 0);
+                return;
+            }
+            kb.MoveAndResize(new Windows.Graphics.RectInt32(
+                doc.Position.X, doc.Position.Y + doc.Size.Height,
+                doc.Size.Width, 210));
+            if (_keyboardExterior && _keyboardOpen)
+                ShowWindow(WinRT.Interop.WindowNative.GetWindowHandle(kbNative), 4);
+        }
+        catch
+        {
+            // Geometry sync must never take the page down.
+        }
+    }
+
+    private void SetExteriorKeyboardVisible(bool visible)
+    {
+        try
+        {
+            if (_keyboardWindow?.Handler?.PlatformView is not Microsoft.UI.Xaml.Window native)
+                return;
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(native);
+            ShowWindow(hwnd, visible ? 4 /* SW_SHOWNOACTIVATE */ : 0 /* SW_HIDE */);
+            if (visible)
+                SyncExteriorKeyboard();
+        }
+        catch
+        {
+            // See OnExteriorKeyboardReady.
+        }
+    }
+
+    private static Microsoft.UI.Windowing.AppWindow? GetAppWindow(Microsoft.UI.Xaml.Window native)
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(native);
+        var id = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+        return Microsoft.UI.Windowing.AppWindow.GetFromWindowId(id);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
+    private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int index);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int index, IntPtr value);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int command);
+#endif
 
     private void SetKeyVisual(string identity, bool down)
     {
