@@ -23,13 +23,30 @@ namespace FloatingMarkerWindows;
 // HOW TO ADD A CURSOR (the whole point of the system):
 //   1. Give it pixels: extend Cursors/build_cursor_resources.py
 //      (pixels are generated, never hand-drawn, so spans and
-//      hotspots are exact), run Cursors/build-cursors.ps1 on the
-//      rig to rebuild CursorResources.dll, and check the DLL in.
-//      The new cursor gets the next RT_GROUP_CURSOR id in
-//      Cursors/cursors.rc (101 and 102 are taken).
-//   2. Add ONE entry to the Registry below: a name, and either a
+//      hotspots are exact) and run it; it regenerates the .cur
+//      files and Cursors/app.rc.
+//   2. Give the new cursor the next RT_GROUP_CURSOR id in
+//      app.rc — with two hard rules, both measured in the
+//      framework spike (2026-11-29/30; see research/
+//      custom-cursor-issue.md in the repo):
+//        * NEVER an id in [100, 118]: the WinRT cursor loader
+//          (InputDesktopResourceCursor.CreateFromModule) returns
+//          a BUILT-IN cursor for ids in that band instead of the
+//          resource — pass 9's ids 101/102 loaded successfully
+//          and displayed as an I-beam and an hourglass.
+//        * The resource must live in the app EXE itself: the
+//          same out-of-band ids in a side DLL throw 0x80070716
+//          (resource name not found) on this route, even though
+//          plain Win32 LoadCursor reads that DLL fine. Pass 10
+//          therefore embeds the cursors in the exe: app.rc is
+//          compiled at build time (the FmEmbedExeResources
+//          targets in the csproj) into the one merged Win32
+//          resource csc embeds, alongside MAUI's icon, the App
+//          SDK's merged manifest and the version info. The
+//          pass 8/9 side DLL (CursorResources.dll) is retired.
+//   3. Add ONE entry to the Registry below: a name, and either a
 //      resource id or a system shape.
-//   3. Select it: wherever the selection rule lives (today: the
+//   4. Select it: wherever the selection rule lives (today: the
 //      document page's poll — crosshair when the "Tip crosshair"
 //      setting is on, blank when it is off, the explicit Arrow
 //      off the canvas), return the new name. Nothing else changes.
@@ -69,16 +86,23 @@ internal enum FmCursor
 
 internal sealed class CursorManager
 {
-    private const string ResourceModule = "CursorResources.dll";
+    // Pass 10: resource cursors load from the app EXE itself —
+    // the only module the WinRT loader reads out-of-band ids
+    // from (see the header comment). 
+    private static string ResourceModule =>
+        Environment.ProcessPath ??
+        Path.Combine(AppContext.BaseDirectory,
+            "FloatingMarkerWindows.exe");
 
     // The registry. A resource id is an RT_GROUP_CURSOR id in
-    // CursorResources.dll (see Cursors/cursors.rc); a null id
-    // with a non-null shape is a framework system cursor.
+    // the exe (see Cursors/app.rc); a null id with a non-null
+    // shape is a framework system cursor. Ids 217/218 are
+    // outside the [100, 118] built-in band.
     private static readonly (FmCursor Name, int? ResourceId,
         InputSystemCursorShape? Shape)[] Registry =
     {
-        (FmCursor.Blank, 101, null),
-        (FmCursor.Crosshair, 102, null),
+        (FmCursor.Blank, 218, null),
+        (FmCursor.Crosshair, 217, null),
         (FmCursor.Arrow, null, InputSystemCursorShape.Arrow),
     };
 
@@ -113,10 +137,8 @@ internal sealed class CursorManager
                 InputCursor created;
                 if (resourceId is { } id)
                 {
-                    var path = Path.Combine(
-                        AppContext.BaseDirectory, ResourceModule);
                     created = InputDesktopResourceCursor
-                        .CreateFromModule(path, (uint)id);
+                        .CreateFromModule(ResourceModule, (uint)id);
                 }
                 else
                 {
@@ -126,7 +148,7 @@ internal sealed class CursorManager
                 CanvasTipCursor.Log(
                     $"cursor manager: '{name}' loaded " +
                     (resourceId is { } rid
-                        ? $"from {ResourceModule} id {rid}"
+                        ? $"from {Path.GetFileName(ResourceModule)} id {rid}"
                         : $"as system shape {shape}"));
                 return created;
             }

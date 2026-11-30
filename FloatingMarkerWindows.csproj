@@ -44,6 +44,20 @@
 		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">21.0</SupportedOSPlatformVersion>
 		<SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</SupportedOSPlatformVersion>
 		<TargetPlatformMinVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</TargetPlatformMinVersion>
+
+		<!-- Pass 10: the exe's Win32 resources come from ONE merged
+		     .res (built by the FmCompileExeResources target below
+		     from Cursors\app.rc): MAUI's resizetizer app icon, the
+		     Windows App SDK's merged app manifest, the version
+		     info, and the cursor groups at ids 217/218 that
+		     CursorManager loads from the exe module. csc cannot
+		     take a Win32 resource file alongside its own
+		     /win32icon and /win32manifest (CS1564/CS1565), so
+		     FmUseExeResources points Win32Resource at the merged
+		     file and clears the other two after the SDK targets
+		     have set them. (Win32Resource is set in the target,
+		     not here: $(IntermediateOutputPath) has no final
+		     value yet at this point in evaluation.) -->
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -71,19 +85,54 @@
 		<None Remove="EngineTests\**\*" />
 	</ItemGroup>
 
-	<ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
-		<!-- Pass 9 (was BlankCursor.dll in pass 8): resource-only
-		     DLL holding the cursor resources of the cursor
-		     management system — a fully transparent CURSOR (id
-		     101) and the custom crosshair CURSOR (id 102) —
-		     loaded at runtime by CursorManager as framework
-		     cursors (InputDesktopResourceCursor) and applied to
-		     the island's InputPointerSource over the canvas.
-		     Rebuilt from the generated sources in Cursors\ by
-		     Cursors\build-cursors.ps1 (rc/link); the binary is
-		     checked in next to this project file. -->
-		<None Include="CursorResources.dll" CopyToOutputDirectory="PreserveNewest" />
-	</ItemGroup>
+	<!-- Pass 10: compile Cursors\app.rc into the merged Win32
+	     resource file csc embeds in the exe (see Win32Resource
+	     above). The .rc references three files that only exist as
+	     build products — the SDK's merged app manifest
+	     (CreateWinRTRegistration) and MAUI's resizetizer app icon
+	     (ResizetizeImages) — so those targets run first and their
+	     outputs are staged next to the .rc, together with the
+	     generated .cur files. Inputs/Outputs keep the rc compile
+	     incremental; the property clearing lives in the separate
+	     always-run target below because an up-to-date-skipped
+	     target must never leave Win32Manifest/Win32Icon set. -->
+	<Target Name="FmCompileExeResources"
+			Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+			DependsOnTargets="CreateWinRTRegistration;ResizetizeImages"
+			Inputs="$(MSBuildProjectDirectory)\Cursors\app.rc;$(MSBuildProjectDirectory)\Cursors\crosshair.cur;$(MSBuildProjectDirectory)\Cursors\blank.cur;$(IntermediateOutputPath)Manifests\app.manifest;$(IntermediateOutputPath)resizetizer\r\appicon.ico"
+			Outputs="$(IntermediateOutputPath)fmres\fmapp.res">
+		<PropertyGroup>
+			<_FmResDir>$(IntermediateOutputPath)fmres\</_FmResDir>
+		</PropertyGroup>
+		<MakeDir Directories="$(_FmResDir)" />
+		<Copy SourceFiles="$(IntermediateOutputPath)Manifests\app.manifest" DestinationFiles="$(_FmResDir)app.manifest" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="$(IntermediateOutputPath)resizetizer\r\appicon.ico" DestinationFiles="$(_FmResDir)appicon.ico" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="$(MSBuildProjectDirectory)\Cursors\app.rc" DestinationFolder="$(_FmResDir)" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="$(MSBuildProjectDirectory)\Cursors\crosshair.cur;$(MSBuildProjectDirectory)\Cursors\blank.cur" DestinationFolder="$(_FmResDir)" SkipUnchangedFiles="true" />
+		<Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\Cursors\build-app-res.ps1&quot; -ResDir &quot;$(IntermediateOutputPath)fmres&quot;" />
+	</Target>
+
+	<!-- Pass 10: clear the two properties csc would otherwise
+	     embed its own icon/manifest from, next to the merged
+	     Win32 resource (CS1564/CS1565): Win32Manifest directly,
+	     and ApplicationIcon, which is what the Csc task's
+	     Win32Icon parameter actually reads
+	     (Microsoft.CSharp.Core.targets). This must run after
+	     SetWin32ManifestProperties, which the SDK appends to
+	     CoreCompileDependsOn after this project's own entries —
+	     a BeforeTargets="CoreCompile" hook runs after ALL of
+	     CoreCompile's DependsOnTargets, so it clears last.
+	     Always runs: no Inputs/Outputs. -->
+	<Target Name="FmUseExeResources"
+			Condition="$([MSBuild]::IsOSPlatform('Windows'))"
+			BeforeTargets="CoreCompile"
+			DependsOnTargets="FmCompileExeResources">
+		<PropertyGroup>
+			<Win32Resource>$(IntermediateOutputPath)fmres\fmapp.res</Win32Resource>
+			<Win32Manifest></Win32Manifest>
+			<ApplicationIcon></ApplicationIcon>
+		</PropertyGroup>
+	</Target>
 
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
