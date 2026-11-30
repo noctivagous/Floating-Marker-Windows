@@ -523,6 +523,103 @@ public partial class DocumentPage : ContentPage
         HandlerChanged += (_, _) => AttachNativeKeyHandlers();
     }
 
+    // ---------- window chrome (stage 1) ----------
+
+#if WINDOWS
+    private ShellParts.WindowChrome? _windowChrome;
+
+    private void TryInstallWindowChrome()
+    {
+        if (_windowChrome is not null)
+            return;
+        try
+        {
+            if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window nativeWindow)
+            {
+                _windowChrome = ShellParts.WindowChrome.Install(
+                    nativeWindow, GetChromeRegions,
+                    msg => CanvasTipCursor.Log(msg));
+                if (_windowChrome is not null)
+                {
+                    _windowChrome.StateChanged += () => Dispatcher.Dispatch(() =>
+                    {
+                        RefreshCaptionGlyphs();
+                        _windowChrome?.RefreshRegions();
+                        RestartChromeRegionTimer();
+                    });
+                    TitlebarBand.SizeChanged += (_, _) => _windowChrome?.RefreshRegions();
+                    // The framework finishes setting up the window
+                    // after install (frame bits re-applied at show,
+                    // titlebar strip added late); one delayed
+                    // re-assert catches the settled state. The
+                    // chrome's ApplyFrame is idempotent and logs
+                    // only what it changed.
+                    var timer = Dispatcher.CreateTimer();
+                    timer.Interval = TimeSpan.FromSeconds(3);
+                    timer.IsRepeating = false;
+                    timer.Tick += (_, _) => _windowChrome?.ReassertFrame();
+                    timer.Start();
+                }
+            }
+        }
+        catch
+        {
+            // The native frame stays if the chrome cannot install;
+            // the app must never go down over its own titlebar.
+        }
+    }
+
+    // The chrome's regions, from the band's laid-out boxes (the
+    // layout kit's convention: the caption.* / drag.* boxes ARE the
+    // hit regions). Null until the band has been laid out. The chip
+    // bar is carved out of the drag region so its buttons keep
+    // their clicks.
+    private ShellParts.ChromeRegions? GetChromeRegions()
+    {
+        var band = TitlebarBand.Bounds;
+        if (band.Width <= 0 || CaptionBar.Width <= 0)
+            return null;
+        Rect Button(Border b) => new(
+            band.X + CaptionBar.Bounds.X + b.Bounds.X,
+            band.Y + CaptionBar.Bounds.Y + b.Bounds.Y,
+            b.Bounds.Width, b.Bounds.Height);
+        var chips = ChipBar.Bounds;
+        return new ShellParts.ChromeRegions(
+            Drag: new Rect(band.X, band.Y, band.Width, band.Height),
+            Minimize: Button(CaptionMinButton),
+            Maximize: Button(CaptionMaxButton),
+            Close: Button(CaptionCloseButton),
+            Excluded: new[] { new Rect(band.X + chips.X, band.Y + chips.Y, chips.Width, chips.Height) });
+    }
+
+    private void RefreshCaptionGlyphs()
+    {
+        if (_windowChrome is not null)
+            CaptionMaxGlyph.Text = _windowChrome.IsMaximized ? "❐" : "▢";
+    }
+
+    // After a window state change the band's final Bounds settle
+    // a beat after WM_SIZE; a second region refresh on a short
+    // timer keeps the pointer source's regions matched to the
+    // laid-out band (measured: without it the regions stayed at
+    // the pre-maximise width and the caption buttons went dead
+    // in the maximised state).
+    private Microsoft.Maui.Dispatching.IDispatcherTimer? _chromeRegionTimer;
+
+    private void RestartChromeRegionTimer()
+    {
+        if (_chromeRegionTimer is null)
+        {
+            _chromeRegionTimer = Dispatcher.CreateTimer();
+            _chromeRegionTimer.Interval = TimeSpan.FromMilliseconds(180);
+            _chromeRegionTimer.IsRepeating = false;
+            _chromeRegionTimer.Tick += (_, _) => _windowChrome?.RefreshRegions();
+        }
+        _chromeRegionTimer.Stop();
+        _chromeRegionTimer.Start();
+    }
+#endif
+
     // ---------- titlebar band and controls ----------
 
     private void BuildTitlebarControls()
@@ -5726,6 +5823,7 @@ public partial class DocumentPage : ContentPage
 #if WINDOWS
         TryInstallTipCursor();
         TryInstallBridgePointer();
+        TryInstallWindowChrome();
         StartPointerPoll();
         if (_nativeKeyHandlersAttached)
             return;

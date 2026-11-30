@@ -7,13 +7,45 @@
     <Grid RowDefinitions="46,*" BackgroundColor="#262628">
         <!-- In-window titlebar band: FM places live status at the left of
              the Mac titlebar and drawer controls at the right. -->
-        <Grid x:Name="TitlebarBand" Grid.Row="0" ColumnDefinitions="*,Auto"
-              BackgroundColor="#323234" Padding="10,5">
+        <Grid x:Name="TitlebarBand" Grid.Row="0" ColumnDefinitions="*,Auto,Auto"
+              BackgroundColor="#323234" Padding="10,5,0,5">
             <Label x:Name="StatusLabel" AutomationId="StatusReadout"
                    VerticalOptions="Center" TextColor="#F2F2F2" FontSize="13"
                    LineBreakMode="TailTruncation" />
             <HorizontalStackLayout x:Name="ChipBar" Grid.Column="1"
-                                   Spacing="6" VerticalOptions="Center" />
+                                   Spacing="6" VerticalOptions="Center"
+                                   Margin="0,0,10,0" />
+            <!-- WindowChrome (stage 1): the band IS the titlebar of a
+                 borderless window. These are drawn caption buttons;
+                 their behaviour comes from the chrome's WM_NCHITTEST
+                 regions (HTMINBUTTON / HTMAXBUTTON / HTCLOSE), not
+                 from clicks, so they are Borders with glyphs. The
+                 Borders carry AutomationIds + descriptions so the
+                 layout harness can measure them (rulers precedent). -->
+            <HorizontalStackLayout x:Name="CaptionBar" Grid.Column="2" Spacing="0"
+                                   VerticalOptions="Center">
+                <Border x:Name="CaptionMinButton" AutomationId="CaptionMinButton"
+                        WidthRequest="46" HeightRequest="36"
+                        BackgroundColor="Transparent" StrokeThickness="0"
+                        SemanticProperties.Description="Minimize window">
+                    <Label Text="—" TextColor="#F2F2F2" FontSize="11"
+                           HorizontalOptions="Center" VerticalOptions="Center" />
+                </Border>
+                <Border x:Name="CaptionMaxButton" AutomationId="CaptionMaxButton"
+                        WidthRequest="46" HeightRequest="36"
+                        BackgroundColor="Transparent" StrokeThickness="0"
+                        SemanticProperties.Description="Maximize window">
+                    <Label x:Name="CaptionMaxGlyph" Text="▢" TextColor="#F2F2F2" FontSize="11"
+                           HorizontalOptions="Center" VerticalOptions="Center" />
+                </Border>
+                <Border x:Name="CaptionCloseButton" AutomationId="CaptionCloseButton"
+                        WidthRequest="46" HeightRequest="36"
+                        BackgroundColor="Transparent" StrokeThickness="0"
+                        SemanticProperties.Description="Close window">
+                    <Label Text="✕" TextColor="#F2F2F2" FontSize="11"
+                           HorizontalOptions="Center" VerticalOptions="Center" />
+                </Border>
+            </HorizontalStackLayout>
         </Grid>
 
         <Grid x:Name="CanvasHost" Grid.Row="1" BackgroundColor="#3A3A3C"
