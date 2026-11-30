@@ -335,8 +335,6 @@ public partial class DocumentPage : ContentPage
 
     private readonly record struct KeyStroke(string Identity, bool Control, bool Shift, bool Alt = false);
 
-    private sealed record FmKey(string Identity, string Caption);
-
     private const double CursorStep = 10;
     // Batch 1: document points live on an infinite canvas; the
     // only bound is this sanity clamp (replaces the 1200x900 page
@@ -346,7 +344,7 @@ public partial class DocumentPage : ContentPage
     private const double LayersWidth = 292;
     private const double KeyboardHeight = 196;
 
-    private readonly Dictionary<string, Border> _keyViews = new(StringComparer.Ordinal);
+    private ShellParts.KeycapGrid? _keycapGrid;
     private readonly Dictionary<string, Border> _chipViews = new(StringComparer.Ordinal);
     // Ink Tray (pass 13) views, rebuilt by RefreshTray as the ink
     // state changes: the colour row's swatches and the per-mode
@@ -481,8 +479,6 @@ public partial class DocumentPage : ContentPage
     private bool _onScreenControlLatch;
     private bool _nativeKeyHandlersAttached;
 
-    private static readonly Color KeyBackground = Color.FromArgb("#303032");
-    private static readonly Color KeyDownBackground = Color.FromArgb("#0A84FF");
     private static readonly Color ChipBackground = Color.FromArgb("#3A3A3C");
     private static readonly Color ChipSelectedBackground = Color.FromArgb("#0A84FF");
     private static readonly Color ControlBackground = Color.FromArgb("#38383A");
@@ -1326,144 +1322,55 @@ public partial class DocumentPage : ContentPage
     // FM expects from the physical keyboard.
     private void BuildKeyboardPanel()
     {
+        // Stage 4: the panel is one drawn KeycapGrid — FM's rows
+        // and captions, the 3x3 nav cluster, and the placement key
+        // in the cluster's top-left cell (stage 2; its legend names
+        // the current placement, INT / EXT). The drawer keys J/K/L
+        // carry the design study's warm accent.
+        static ShellParts.KeycapGrid.KeySpec Key(
+            string identity, string? caption, bool accent = false) =>
+            new(identity, caption, Accent: accent);
         var fmRows = new[]
         {
             new[]
             {
-                new FmKey("Q", "Quit Current Point"), new FmKey("W", "Stamp Line"),
-                new FmKey("E", "Rounded Corner Bow ↻"), new FmKey("R", "Complete Shape"),
-                new FmKey("T", "Hard Corner Bow ↻"), new FmKey("Y", "Ellipse by Two Axes"),
-                new FmKey("U", "Rectangle by Two Lines"),
+                Key("Q", "Quit Current Point"), Key("W", "Stamp Line"),
+                Key("E", "Rounded Corner Bow ↻"), Key("R", "Complete Shape"),
+                Key("T", "Hard Corner Bow ↻"), Key("Y", "Ellipse by Two Axes"),
+                Key("U", "Rectangle by Two Lines"),
             },
             new[]
             {
-                new FmKey("A", "End"), new FmKey("S", "Smoothed Points"),
-                new FmKey("D", "Rounded Corner"), new FmKey("F", "B-Spline"),
-                new FmKey("G", "Hard Corner"), new FmKey("H", "Fill Mode Toggle"),
-                new FmKey("J", "Ink Settings"), new FmKey("K", "Keyboard Panel"),
-                new FmKey("L", "Layers Panel"),
+                Key("A", "End"), Key("S", "Smoothed Points"),
+                Key("D", "Rounded Corner"), Key("F", "B-Spline"),
+                Key("G", "Hard Corner"), Key("H", "Fill Mode Toggle"),
+                Key("J", "Ink Settings", accent: true), Key("K", "Keyboard Panel", accent: true),
+                Key("L", "Layers Panel", accent: true),
             },
             new[]
             {
-                new FmKey("Z", "Undo"), new FmKey("X", "Redo"),
-                new FmKey("C", "Rounded Corner Bow ↺"), new FmKey("V", "Vanishing Point"),
-                new FmKey("B", "Hard Corner Bow ↺"), new FmKey("N", "Nozzle Subtract"),
-                new FmKey("M", "Nozzle Add"), new FmKey(",", "Union"),
-                new FmKey(".", "Intersection"), new FmKey("/", "Subtraction"),
+                Key("Z", "Undo"), Key("X", "Redo"),
+                Key("C", "Rounded Corner Bow ↺"), Key("V", "Vanishing Point"),
+                Key("B", "Hard Corner Bow ↺"), Key("N", "Nozzle Subtract"),
+                Key("M", "Nozzle Add"), Key(",", "Union"),
+                Key(".", "Intersection"), Key("/", "Subtraction"),
             },
         };
-
-        var rows = new VerticalStackLayout { Spacing = 5, VerticalOptions = LayoutOptions.Center };
-        for (var i = 0; i < fmRows.Length; i++)
+        var nav = new ShellParts.KeycapGrid.KeySpec?[]
         {
-            var row = new HorizontalStackLayout
-            {
-                Spacing = 4,
-                Margin = new Thickness(i == 1 ? 18 : i == 2 ? 42 : 0, 0, 0, 0),
-            };
-            foreach (var key in fmRows[i])
-                row.Add(CreateKey(key.Identity, key.Caption, 64));
-            rows.Add(row);
-        }
-        KeyboardPanelHost.Add(rows, 0, 0);
-
-        var nav = new Grid
+            new("##placement", null, "INT"), new("Up", null, "↑"), null,
+            new("Left", null, "←"), new("Down", null, "↓"), new("Right", null, "→"),
+            new("Control", null, "Ctrl"), new("Shift", null, "Shift"), new("Escape", null, "Esc"),
+        };
+        _keycapGrid = new ShellParts.KeycapGrid(OnScreenKeyTap)
         {
-            RowDefinitions = new RowDefinitionCollection
-            {
-                new RowDefinition(GridLength.Star), new RowDefinition(GridLength.Star),
-                new RowDefinition(GridLength.Star),
-            },
-            ColumnDefinitions = new ColumnDefinitionCollection
-            {
-                new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star),
-                new ColumnDefinition(GridLength.Star),
-            },
-            RowSpacing = 4,
-            ColumnSpacing = 4,
-            WidthRequest = 164,
+            AutomationId = "KeycapGrid",
             VerticalOptions = LayoutOptions.Center,
         };
-        AddNavKey(nav, "Up", "↑", 0, 1);
-        AddNavKey(nav, "Left", "←", 1, 0);
-        AddNavKey(nav, "Down", "↓", 1, 1);
-        AddNavKey(nav, "Right", "→", 1, 2);
-        AddNavKey(nav, "Control", "Ctrl", 2, 0);
-        AddNavKey(nav, "Shift", "Shift", 2, 1);
-        AddNavKey(nav, "Escape", "Esc", 2, 2);
-        // Stage 2: the placement key (top-left nav cell) flips the
-        // Keyboard Panel between its interior drawer and the
-        // exterior drawer under the window. Its label names the
-        // current placement: INT / EXT.
-        _placementKey = CreateKey("##placement", null, 52, "INT");
-        nav.Add(_placementKey, 0, 0);
-        if (_placementKey.Content is VerticalStackLayout placementStack &&
-            placementStack.Children.FirstOrDefault() is Label placementLabel)
-            _placementKeyLabel = placementLabel;
-        KeyboardPanelHost.Add(nav, 2, 0);
+        _keycapGrid.SetKeys(fmRows, nav);
+        KeyboardPanelHost.Add(_keycapGrid, 0, 0);
+        Grid.SetColumnSpan(_keycapGrid, 3);
     }
-
-    private void AddNavKey(Grid nav, string identity, string label, int row, int column)
-    {
-        var key = CreateKey(identity, null, 52, label);
-        nav.Add(key, column, row);
-    }
-
-    private Border CreateKey(string identity, string? caption, double width, string? display = null)
-    {
-        var stack = new VerticalStackLayout
-        {
-            Spacing = 0,
-            VerticalOptions = LayoutOptions.Center,
-        };
-        stack.Add(new Label
-        {
-            Text = display ?? identity,
-            TextColor = Colors.White,
-            FontSize = 15,
-            FontAttributes = FontAttributes.Bold,
-            HorizontalTextAlignment = TextAlignment.Center,
-        });
-        if (!string.IsNullOrEmpty(caption))
-        {
-            stack.Add(new Label
-            {
-                Text = caption,
-                TextColor = Color.FromArgb("#C9C9CC"),
-                FontSize = 6.5,
-                HorizontalTextAlignment = TextAlignment.Center,
-                LineBreakMode = LineBreakMode.WordWrap,
-                MaxLines = 2,
-            });
-        }
-
-        var key = new Border
-        {
-            AutomationId = $"Key{AutomationSuffix(identity)}",
-            WidthRequest = width,
-            HeightRequest = 54,
-            Padding = new Thickness(3, 2),
-            BackgroundColor = KeyBackground,
-            Stroke = Color.FromArgb("#5C5C60"),
-            StrokeThickness = 1,
-            Content = stack,
-        };
-        SemanticProperties.SetDescription(key, $"Key {identity}");
-        key.GestureRecognizers.Add(new TapGestureRecognizer
-        {
-            Command = new Command(() => OnScreenKeyTap(identity)),
-        });
-        _keyViews[identity] = key;
-        return key;
-    }
-
-    private static string AutomationSuffix(string identity) => identity switch
-    {
-        "," => "Comma",
-        "." => "Period",
-        "/" => "Slash",
-        _ => identity,
-    };
 
     // ---------- the one key-click handler ----------
 
@@ -4851,8 +4758,6 @@ public partial class DocumentPage : ContentPage
 
     // ---------- keyboard placement: interior / exterior (stage 2) ----------
 
-    private Border? _placementKey;
-    private Label? _placementKeyLabel;
     private bool _keyboardExterior;
     private Window? _keyboardWindow;
     private Grid? _keyboardPageHost;
@@ -4870,8 +4775,7 @@ public partial class DocumentPage : ContentPage
     {
 #if WINDOWS
         _keyboardExterior = !_keyboardExterior;
-        if (_placementKeyLabel is not null)
-            _placementKeyLabel.Text = _keyboardExterior ? "EXT" : "INT";
+        _keycapGrid?.SetDisplay("##placement", _keyboardExterior ? "EXT" : "INT");
         if (_keyboardExterior)
         {
             EnsureExteriorKeyboard();
@@ -5022,8 +4926,7 @@ public partial class DocumentPage : ContentPage
 
     private void SetKeyVisual(string identity, bool down)
     {
-        if (_keyViews.TryGetValue(identity, out var key))
-            key.BackgroundColor = down ? KeyDownBackground : KeyBackground;
+        _keycapGrid?.SetDown(identity, down);
     }
 
     // ---------- canvas ----------
