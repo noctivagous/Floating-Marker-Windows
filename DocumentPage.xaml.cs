@@ -260,6 +260,26 @@ namespace FloatingMarkerWindows;
 // points) carrying FM's shape-key record: the slot shape name
 // and the authored mode points (FMShapeKeyDrawable's
 // pointsArrayForModeBounds), saved in fmkr:FMSPShapeKeyInfo.
+//
+// Brush tip palette keys (batch 3): the number row selects
+// palette segments directly, using the palette's own segment
+// labels (FM's Brush Tip Width Palette is an 11-segment control
+// labelled ~,1,2,3,4,5,6,7,8,9,0): ` selects the custom slot
+// (segment 0), 1..9 select segments 1..9, and 0 selects segment
+// 10. FM Mac binds no digit keys at all — its only palette keys
+// are index increment/decrement (= / -), and even those are
+// commented out in its InputInteractionManager — so direct
+// digit selection is this port's completion, keyed by FM's own
+// labels. Collision with the arc key (6), resolved by state as
+// FM resolves its own dual-claimed keys (C, Z): the digit keys
+// select segments only while IDLE — no live stroke points, no
+// arc sequence, no shape in progress. While drawing, 6 stays
+// Arc By Three Points and the other digits stay inert, exactly
+// as before. Selecting a segment applies its width (and with
+// it the tip height, width x Height %) through the existing
+// MarkerSettings.PaletteIndex path: the palette strip in
+// Marker Settings moves, the status readout reports the change,
+// and the drawn tip and tip cursor take the new size.
 public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
@@ -368,6 +388,25 @@ public partial class DocumentPage : ContentPage
         ShapeKind.EllipseByTwoAxes => "EllipseByTwoAxes",
         ShapeKind.ShapeInQuad => "ShapeInQuad",
         _ => "",
+    };
+
+    // The palette segment a number-row key selects, by the
+    // palette's own segment labels (~,1..9,0): the backquote is
+    // the custom slot (segment 0) and 0 is segment 10.
+    private static int? PaletteKeyIndex(string identity) => identity switch
+    {
+        "`" => 0,
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        "5" => 5,
+        "6" => 6,
+        "7" => 7,
+        "8" => 8,
+        "9" => 9,
+        "0" => 10,
+        _ => null,
     };
     private string? _currentFilePath;
     private string _inkColorName = "Black";
@@ -1053,6 +1092,17 @@ public partial class DocumentPage : ContentPage
             // transform the selection when there is one, and adjust
             // the brush tip when there is not.
             TryTransformKey(identity, stroke);
+        }
+        else if (!stroke.Control && !stroke.Shift && _livePoints.Count == 0 &&
+                 _arcStage == ArcStage.None && _shapeKind == ShapeKind.None &&
+                 PaletteKeyIndex(identity) is { } paletteIndex)
+        {
+            // Number-row palette keys (batch 3), idle only — see
+            // the header comment. While drawing, the digits keep
+            // their drawing meaning below (6 = arc).
+            MarkerSettings.Current.PaletteIndex = paletteIndex;
+            InvalidateCanvas();
+            UpdateStatus();
         }
         else if (!stroke.Control && TryDrawingKey(identity))
         {

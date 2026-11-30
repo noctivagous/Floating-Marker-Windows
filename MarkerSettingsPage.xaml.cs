@@ -41,6 +41,21 @@ public partial class MarkerSettingsPage : ContentPage
         InitializeComponent();
         BuildStrip();
         _m.PropertyChanged += (_, _) => _dial?.InvalidateSurface();
+        // Batch 3: the palette keys in the document window change
+        // the model from outside this page. RefreshAll was only
+        // called from this page's own controls, so the palette
+        // strip kept showing the old selection after a digit key
+        // had already applied the new segment's width (measured
+        // by pixel sample: the accent stayed on segment 1 after
+        // '3'). Refresh when the palette state changes.
+        _m.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(MarkerSettings.PaletteIndex)
+                or nameof(MarkerSettings.BrushWidth)
+                or nameof(MarkerSettings.StartingWidth)
+                or nameof(MarkerSettings.Coefficient))
+                Dispatcher.Dispatch(RefreshAll);
+        };
     }
 
     private void RefreshAll()
