@@ -1,6 +1,7 @@
 # Research: The Custom Cursor Issue
 
-Status: open — framework spike in progress (see §7)
+Status: RESOLVED 2026-11-30 — hypothesis confirmed with a refinement
+(see §7); full measurements in FM-Framework-Spike-Comparison.md
 First recorded: 2026-11-29
 Scope: Floating Marker Windows (.NET MAUI on Windows / WinUI 3 hosting),
 the document-window canvas cursor.
@@ -23,6 +24,11 @@ That requires two things of the framework:
 2. A **blank cursor** displayed as truly blank over the canvas.
 
 Both fail in the current setup, in a specific and measurable way (§3).
+
+**Resolution (2026-11-30):** both now work in the existing MAUI
+app when the cursor resources use out-of-band ids embedded in the
+app module itself (§7). The failure above was real; its cause was
+not the hosting layer.
 
 ## 2. Environment
 
@@ -167,6 +173,46 @@ Test in progress (framework spike, user decision 2026-11-29):
 Until the re-test lands, no conclusion in §4–§5 about *why* the
 substitution happens should be treated as settled. What is settled
 is the symptom (§3) and the delivery facts (mouse messages, §4).
+
+### Outcome (2026-11-30)
+
+**The hypothesis is confirmed, with one refinement.** The re-test
+(ids **217 crosshair / 218 blank**) passed in the existing MAUI
+app: the crosshair displayed as itself (hotspot (16,16), 25×25
+bbox, the glyph's own 49 line pixels, stable 0–30 s) and the
+blank applied as a truly transparent cursor, under the same
+GetCursorInfo + DrawIconEx protocol that recorded the §3 symptom.
+The refinement: out-of-band ids are necessary but not sufficient
+on the WinRT `CreateFromModule` route — **the resource must also
+live in the app module itself**. The same ids in the side DLL
+throw 0x80070716 (resource name not found) in both MAUI and a
+pure WinUI 3 spike, while plain Win32 `LoadCursor` reads that DLL
+fine. The working spike route embedded rc-compiled resources
+into the exe (post-build injection for MAUI; `Win32Resource` at
+build time for the WinUI spike).
+
+So §1's status is: the hosting-layer conclusion of passes 8–9 was
+a **misattribution** — the layer was never given a fair test,
+because the ids collided and the resource sat where the WinRT
+loader does not look. What survives from §4 as a genuine MAUI
+deficit is mouse-message delivery (the poll), which the spike
+confirmed is framework-specific: both the WinUI 3 and WPF spikes
+received SendInput through ordinary pointer events.
+
+A second test the user asked for — a true hide via
+`ShowCursor(FALSE)` driven from the poll gate, selecting no glyph
+at all — balanced its counter perfectly (FALSE→−1, TRUE→0, 18
+transitions) but did **not** hide the displayed cursor: the
+standard arrow remained over the canvas by external sampling and
+by the app's own in-process sampler. Counter discipline is not
+display control in this hosting; the embedded-resource route is
+the one that works.
+
+Full evidence: `FM-Framework-Spike-Comparison.md`, captures in
+`spike-captures/` (workspace). The spike's dev-tree changes were
+restored byte-for-byte; adopting the fix in the app (merged .res
+at build time, CursorManager pointed at the exe module) is a
+separate, user-gated change.
 
 ## 8. Evidence on file
 
