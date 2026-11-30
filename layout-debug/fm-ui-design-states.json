@@ -1,0 +1,14 @@
+[
+  { "label": "01-default" },
+  { "label": "02-laptop", "clickText": "14″ Laptop" },
+  { "label": "03-laptop-multi", "clickText": "Multi-window" },
+  { "label": "04-desktop-again", "clickText": "27″ Desktop" },
+  { "label": "05-keyboard-exterior", "clickText": "Exterior" },
+  { "label": "06-menu2", "clickText": "2 · Horizontal bar" },
+  { "label": "07-menu3", "clickText": "3 · Key-summoned" },
+  { "label": "08-nav-open", "key": "m" },
+  { "label": "09-ink-toggle", "key": "j" },
+  { "label": "10-layers-open", "key": "l" },
+  { "label": "11-keyboard-toggle", "key": "k" },
+  { "label": "12-tip-open", "clickText": "TIPnib" }
+]
