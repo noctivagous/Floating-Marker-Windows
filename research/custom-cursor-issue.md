@@ -214,6 +214,46 @@ restored byte-for-byte; adopting the fix in the app (merged .res
 at build time, CursorManager pointed at the exe module) is a
 separate, user-gated change.
 
+## 7a. The comparison, measured
+
+Framework spike, 2026-11-29/30. One protocol for every column:
+pointer parked over the canvas from the interactive session,
+`GetCursorInfo` + `DrawIconEx` captures of the displayed cursor at
+0/5/15/30 s, `SendInput`/`keybd_event` for delivery tests. Harness
+evidence throughout — the user's physical hand remains the final
+check, as it correctly was for passes 6–9.
+
+| Capability | MAUI baseline (ids 101/102, side DLL) | MAUI re-test (ids 217/218, exe-embedded) | MAUI true-hide (`ShowCursor`) | WinUI 3 spike | WPF spike |
+|---|---|---|---|---|---|
+| Crosshair displayed as itself | FAIL — hourglass | **PASS** — hotspot (16,16), bbox 25×25, 49 line px, stable 0–30 s | n/a (no glyph applied) | **PASS** — exe-embedded variant; the side-DLL variant failed 0x80070716 | **PASS** — capture byte-identical to the MAUI re-test's |
+| Blank truly blank | FAIL — I-beam | **PASS** — the blank's own handle, 0 opaque px in the resource | **FAIL as a hide** — counter perfect (−1/0, 18 balanced transitions incl. Alt+Tab) but the arrow stayed displayed, by external sampling *and* the app's own in-process sampler | **PASS** | **PASS** |
+| Arrow elsewhere in the window | PASS | (not re-measured) | PASS — arrow everywhere, which is the failure | PASS after real movement; the crosshair persisting after `SetCursorPos` *teleports* only is a harness artefact, recorded as one | PASS |
+| Mouse via ordinary events | FAIL — 2 moves in a full session; 16 ms `GetCursorPos` poll instead | unchanged — the poll stays | unchanged | **PASS** — ≈23/25 sweep moves + press via `PointerMoved` | **PASS** — sweep to #25 + presses via `MouseMove` |
+| Keyboard via normal handling | PASS | PASS | PASS | PASS — handler needed on the root grid, not the canvas alone | PASS |
+| Second top-level window | works | — | — | PASS — arrow over the panel window | PASS per the app log; the probe's UIA pass missed the panel (harness caveat) |
+
+Per-column notes:
+
+- **MAUI re-test** is the fix route adopted by user decision
+  (2026-11-30): one merged `.res` (icon + manifest + cursors at
+  217/218) embedded in the exe, `CursorManager` pointed at the exe
+  module. The spike proved the identical bytes by post-build
+  injection; the production build-time form (past MAUI's
+  icon/manifest defaults — csc CS1564/CS1565 in the spike's first
+  attempt) is the first task of the adoption pass.
+- **True-hide** remains a sound idea in a framework whose display
+  the `ShowCursor` counter governs; in this hosting it does not.
+  Why is inference (island input under a different counter); the
+  display fact itself was measured twice over.
+- **WinUI 3** is the standing alternative: no measured deficit,
+  ordinary mouse delivery, the same exe-embedded cursor recipe;
+  engine, settings, `.fmkr` and glyphs carry over, the shell,
+  pages and drawers would be rebuilt.
+- **WPF** was the only route where the cursor was free (a `.cur`
+  file, no resource ids at all) and everything passed first try —
+  at the price of the SkiaSharp.Views.WPF NU1701 .NET Framework
+  compatibility-shim warning and a frozen framework.
+
 ## 8. Evidence on file
 
 - Hourglass diagnostic: `~/workspace/floating-marker-windows/hg-diag/`
@@ -222,5 +262,5 @@ separate, user-gated change.
   entries 2g–2j (2h corrects 2g; the cursor parts of 2i/2j are
   subject to §7).
 - Cursor generator + verification: `app/Cursors/`.
-- Spike comparison (when it lands):
-  `FM-Framework-Spike-Comparison.md`, captures in `spike-captures/`.
+- Spike comparison: `FM-Framework-Spike-Comparison.md`, captures in
+  `spike-captures/{winui,wpf,maui-retest,maui-hide}/`.
