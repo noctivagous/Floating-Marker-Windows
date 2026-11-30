@@ -688,6 +688,7 @@ internal static class PointerPoll
     }
 
     private const int VkLButton = 0x01;
+    private const int VkMButton = 0x04;
 
     public static IntPtr ForegroundWindow => GetForegroundWindow();
 
@@ -703,6 +704,11 @@ internal static class PointerPoll
 
     public static bool LeftButtonDown =>
         (GetAsyncKeyState(VkLButton) & 0x8000) != 0;
+
+    // Batch 1: the middle button — the pan drag's button, read
+    // from the same global state as the left button.
+    public static bool MiddleButtonDown =>
+        (GetAsyncKeyState(VkMButton) & 0x8000) != 0;
 
     // A key's global state right now (used to resync the page's
     // modifier tracking, whose keyup can be missed when focus
@@ -727,6 +733,26 @@ internal static class PointerPoll
         return true;
     }
 
+    // A specific screen point in the given HWND's client
+    // coordinates (physical pixels). The wheel hook reports the
+    // pointer position that came WITH the wheel event, which is
+    // not necessarily where GetCursorPos reads by the time the
+    // handler runs.
+    public static bool TryClientPointAt(IntPtr hwnd, int screenX,
+        int screenY, out int px, out int py)
+    {
+        px = 0;
+        py = 0;
+        if (hwnd == IntPtr.Zero)
+            return false;
+        var point = new PointInt { X = screenX, Y = screenY };
+        if (!ScreenToClient(hwnd, ref point))
+            return false;
+        px = point.X;
+        py = point.Y;
+        return true;
+    }
+
     // The HWND the pointer is physically over right now.
     public static IntPtr WindowUnderCursor()
     {
@@ -738,5 +764,91 @@ internal static class PointerPoll
     public static bool IsWithin(IntPtr ancestor, IntPtr hwnd) =>
         hwnd != IntPtr.Zero && ancestor != IntPtr.Zero &&
         (hwnd == ancestor || IsChild(ancestor, hwnd));
+}
+
+// Batch 1: the scrollwheel. Wheel input does not arrive as window
+// messages in usable quantity in this WinUI island (the pass-7
+// finding for mouse messages generally — the bridge subclass sees
+// essentially none of the physical stream), and the poll cannot
+// read it: GetAsyncKeyState has no wheel channel, the wheel is an
+// event, not a state. A low-level mouse hook (WH_MOUSE_LL) sees
+// every wheel event system-wide with its screen position and
+// delta, independent of message delivery to any window. The hook
+// itself decides nothing: it forwards (screenX, screenY, delta)
+// to the subscriber and always passes the event on; the document
+// page gates it exactly like the pointer poll (foreground
+// process, pointer over this window, canvas gate) before acting.
+// The callback runs on the installing thread, which must pump
+// messages — installation happens on the UI thread, from the
+// poll tick. Keep the callback fast: it only reads the event
+// struct and raises the event.
+internal sealed class WheelHook
+{
+    private const int WhMouseLl = 14;
+    private const int WmMouseWheel = 0x020A;
+
+    private delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook,
+        HookProc proc, IntPtr module, uint threadId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hook,
+        int code, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandle(string? name);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointInt
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MsLlHookStruct
+    {
+        public PointInt Point;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public UIntPtr ExtraInfo;
+    }
+
+    private readonly HookProc _proc;
+    private IntPtr _hook;
+
+    // (screenX, screenY, delta): delta is signed, 120 per notch,
+    // positive = wheel up (away from the user) = zoom in.
+    public event Action<int, int, int>? Wheel;
+
+    private WheelHook()
+    {
+        _proc = Callback;
+    }
+
+    public static WheelHook? Install()
+    {
+        var hook = new WheelHook();
+        hook._hook = SetWindowsHookEx(WhMouseLl, hook._proc,
+            GetModuleHandle(null), 0);
+        return hook._hook != IntPtr.Zero ? hook : null;
+    }
+
+    private IntPtr Callback(int code, IntPtr wParam, IntPtr lParam)
+    {
+        if (code >= 0 && wParam == (IntPtr)WmMouseWheel)
+        {
+            var data = Marshal.PtrToStructure<MsLlHookStruct>(lParam);
+            var delta = (short)(data.MouseData >> 16);
+            Wheel?.Invoke(data.Point.X, data.Point.Y, delta);
+        }
+        return CallNextHookEx(_hook, code, wParam, lParam);
+    }
 }
 #endif

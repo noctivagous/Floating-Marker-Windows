@@ -204,6 +204,40 @@ namespace FloatingMarkerWindows;
 // PathDrawingSession: any other point key while the end is pending
 // completes the arc as its end, and Escape/Q cancels only the arc's
 // own points, never the rest of the live stroke.
+//
+// Infinite-canvas navigation (batch 1, after pass 10): the canvas
+// is a viewport over an unbounded document. The view state is the
+// magnification plus a view offset in document units (_viewOffsetX/
+// _viewOffsetY: the document point at the canvas' top-left). Every
+// screen<->document conversion adds the offset; rendering
+// translates by it; the rulers read document coordinates through
+// it. Content coordinates are never touched by navigation — a
+// .fmkr saved after any amount of panning/zooming is identical to
+// one saved before (proven by file diff in the batch-1 harness).
+// Document points are bounded only by a generous sanity clamp
+// (±100000 pt, DocBound) that replaces the old 1200x900 page clamp.
+//
+// Gestures (chosen against FM's scheme, which leaves both free):
+//   - Scrollwheel zoom AT THE POINTER: the document point under
+//     the pointer stays under the pointer. Steps walk the same
+//     ladder as the magnification menu (25..400%). The wheel does
+//     not arrive as window messages in this WinUI island (the
+//     pass-7 finding for mouse messages generally), so it is read
+//     from a low-level mouse hook (WheelHook in TipCursor.cs) and
+//     gated exactly like the pointer poll: foreground process is
+//     this app, the pointer is over this window, and the canvas
+//     gate accepts the point.
+//   - Middle-button drag pans. FM assigns the left button
+//     completely (click select / drag-move / rectangle), and this
+//     port's pass 6 kept that; the middle button is unused by FM
+//     and is the Windows CAD convention for pan, so the drag
+//     fights nothing: it can start whenever no left-button drag
+//     is in progress, and while it runs the left-button feed is
+//     suspended for those ticks. The grabbed document point stays
+//     under the pointer for the whole drag.
+// The magnification menu zooms about the canvas centre through
+// the same ApplyMagnification, so menu, wheel and status readout
+// (Zoom + View) never disagree.
 public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
@@ -213,6 +247,10 @@ public partial class DocumentPage : ContentPage
     private sealed record FmKey(string Identity, string Caption);
 
     private const double CursorStep = 10;
+    // Batch 1: document points live on an infinite canvas; the
+    // only bound is this sanity clamp (replaces the 1200x900 page
+    // clamp the fixed-page model used).
+    private const double DocBound = 100000;
     private const double InkTrayHeight = 104;
     private const double LayersWidth = 292;
     private const double KeyboardHeight = 196;
@@ -297,6 +335,14 @@ public partial class DocumentPage : ContentPage
     private bool _shadingOn;
     private bool _magnificationMenuOpen;
     private double _magnification = 1.0;
+    // Batch 1: the view offset — the document point shown at the
+    // canvas' top-left corner. View-only state: it is never
+    // written to the document or the .fmkr file.
+    private double _viewOffsetX;
+    private double _viewOffsetY;
+    // The magnification ladder shared by the menu and the wheel.
+    private static readonly int[] MagnificationLadder =
+        { 25, 50, 100, 150, 200, 250, 300, 400 };
     private bool _physicalControlDown;
     private bool _physicalShiftDown;
     private bool _physicalAltDown;
@@ -585,7 +631,7 @@ public partial class DocumentPage : ContentPage
 
     private void BuildMagnificationOptions()
     {
-        foreach (var percent in new[] { 25, 50, 100, 150, 200, 250, 300, 400 })
+        foreach (var percent in MagnificationLadder)
         {
             var option = new Border
             {
@@ -605,14 +651,26 @@ public partial class DocumentPage : ContentPage
             {
                 Command = new Command(() =>
                 {
-                    _magnification = captured / 100.0;
                     _magnificationMenuOpen = false;
                     MagnificationMenu.IsVisible = false;
-                    RefreshMagnificationOptions();
-                    OnPropertyChanged(nameof(MagnificationLabelText));
-                    InvalidateCanvas();
-                    RegenerateTipCursor();
-                    UpdateStatus();
+                    // The menu zooms about the canvas centre, via
+                    // the same path the wheel uses (batch 1).
+                    if (CanvasDipRect() is { } dip)
+                    {
+                        var anchor = DocPointFromDip(
+                            dip.Width / 2, dip.Height / 2);
+                        ApplyMagnification(captured / 100.0, anchor,
+                            dip.Width / 2, dip.Height / 2, dip.Scale);
+                    }
+                    else
+                    {
+                        _magnification = captured / 100.0;
+                        RefreshMagnificationOptions();
+                        OnPropertyChanged(nameof(MagnificationLabelText));
+                        InvalidateCanvas();
+                        RegenerateTipCursor();
+                        UpdateStatus();
+                    }
                 }),
             });
             _magnificationViews[percent] = option;
@@ -627,6 +685,29 @@ public partial class DocumentPage : ContentPage
             option.BackgroundColor = Math.Abs(_magnification - percent / 100.0) < 0.001
                 ? Color.FromArgb("#155A9E")
                 : ControlBackground;
+    }
+
+    // Batch 1: the one magnification path. The anchor document
+    // point stays at the anchor DIP position (relative to the
+    // canvas) across the change: the view offset is recomputed
+    // from the anchor, never accumulated, so repeated zooms do
+    // not drift. anchorDip is in canvas-relative DIPs and
+    // rasterScale is the XAML rasterization scale, matching
+    // DocPointFromDip's arithmetic (doc = dip*scale/mag + offset).
+    private void ApplyMagnification(double newMag, SKPoint anchorDoc,
+        double anchorDipX, double anchorDipY, double rasterScale)
+    {
+        newMag = Math.Clamp(newMag,
+            MagnificationLadder[0] / 100.0,
+            MagnificationLadder[^1] / 100.0);
+        _viewOffsetX = anchorDoc.X - anchorDipX * rasterScale / newMag;
+        _viewOffsetY = anchorDoc.Y - anchorDipY * rasterScale / newMag;
+        _magnification = newMag;
+        RefreshMagnificationOptions();
+        OnPropertyChanged(nameof(MagnificationLabelText));
+        InvalidateCanvas();
+        RegenerateTipCursor();
+        UpdateStatus();
     }
 
     // The 26 labelled keys are FM's own panel definition, read from
@@ -973,8 +1054,8 @@ public partial class DocumentPage : ContentPage
         if (dx == 0 && dy == 0)
             return;
         _cursor = new SKPoint(
-            (float)Math.Clamp(_cursor.X + dx, 0, 1200),
-            (float)Math.Clamp(_cursor.Y + dy, 0, 900));
+            (float)Math.Clamp(_cursor.X + dx, -DocBound, DocBound),
+            (float)Math.Clamp(_cursor.Y + dy, -DocBound, DocBound));
         if (carry && _selection.Count > 0)
         {
             var ddx = _cursor.X - _carryLast.X;
@@ -1377,8 +1458,8 @@ public partial class DocumentPage : ContentPage
             return;
         PushEditUndo($"move-point:{_selLayer}:{_selStroke}:{_selPoint}");
         var p = stroke.Points[_selPoint];
-        p.X = Math.Clamp(p.X + dx, 0, 1200);
-        p.Y = Math.Clamp(p.Y + dy, 0, 900);
+        p.X = Math.Clamp(p.X + dx, -DocBound, DocBound);
+        p.Y = Math.Clamp(p.Y + dy, -DocBound, DocBound);
         stroke.Invalidate();
         _cursor = new SKPoint((float)p.X, (float)p.Y);
         _document.NotifyChanged();
@@ -1743,8 +1824,9 @@ public partial class DocumentPage : ContentPage
 
     // The pointer position arrives in DIPs relative to the canvas;
     // the document point scales to surface pixels, divides out the
-    // magnification and clamps to the document, exactly as the
-    // keyboard cursor does.
+    // magnification and adds the view offset (batch 1: the canvas
+    // is a viewport on an infinite document), clamped only by the
+    // DocBound sanity bound, exactly as the keyboard cursor does.
     private SKPoint DocPointFromDip(double dipX, double dipY)
     {
         var scale = 1.0;
@@ -1760,8 +1842,10 @@ public partial class DocumentPage : ContentPage
         }
 #endif
         return new SKPoint(
-            (float)Math.Clamp(dipX * scale / _magnification, 0, 1200),
-            (float)Math.Clamp(dipY * scale / _magnification, 0, 900));
+            (float)Math.Clamp(dipX * scale / _magnification + _viewOffsetX,
+                -DocBound, DocBound),
+            (float)Math.Clamp(dipY * scale / _magnification + _viewOffsetY,
+                -DocBound, DocBound));
     }
 
 #if WINDOWS
@@ -1788,6 +1872,25 @@ public partial class DocumentPage : ContentPage
     private int _pollLastPx;
     private int _pollLastPy;
     private bool _pollHasLast;
+
+    // Batch 1: middle-button pan state (see the header note for
+    // the gesture choice). _panStart* is the grab: the bridge
+    // pixel and the view offset when the drag began; the offset
+    // is recomputed from the grab each tick, never accumulated.
+    private bool _panning;
+    private bool _panPrevMidDown;
+    private int _panStartPx;
+    private int _panStartPy;
+    private double _panStartOffsetX;
+    private double _panStartOffsetY;
+
+    // Batch 1: the scrollwheel, read from a low-level mouse hook
+    // (wheel input does not arrive as window messages in this
+    // island). _wheelAccum carries sub-notch deltas from
+    // high-resolution wheels; one full notch (120) is one step
+    // on the magnification ladder.
+    private WheelHook? _wheelHook;
+    private int _wheelAccum;
 
     // The bridge pointer needs the window's bridge HWND, which may
     // not exist on the first attach attempt; retry on every call
@@ -1846,6 +1949,97 @@ public partial class DocumentPage : ContentPage
         }
     }
 
+    // Batch 1: install the low-level wheel hook (once). It is
+    // installed from the poll tick, i.e. on the UI thread whose
+    // message loop the hook callback needs.
+    private void TryInstallWheelHook()
+    {
+        if (_wheelHook is not null)
+            return;
+        try
+        {
+            _wheelHook = WheelHook.Install();
+            if (_wheelHook is not null)
+            {
+                _wheelHook.Wheel += OnWheelHook;
+                CanvasTipCursor.Log(
+                    "wheel hook installed (WH_MOUSE_LL): " +
+                    "wheel input read from the hook, gated like the poll");
+            }
+        }
+        catch
+        {
+            // Wheel zoom is an addition; the magnification menu
+            // still zooms without it.
+        }
+    }
+
+    // The wheel handler (batch 1): gated exactly like the poll —
+    // this app in the foreground, the pointer over this window,
+    // and the canvas gate accepting the point. One notch (120)
+    // steps the magnification ladder once, anchored at the
+    // pointer: the document point under the pointer stays under
+    // the pointer (ApplyMagnification recomputes the offset from
+    // the anchor).
+    private void OnWheelHook(int screenX, int screenY, int delta)
+    {
+        try
+        {
+            if (_bridgePointer?.BridgeHwnd is not { } bridge ||
+                bridge == IntPtr.Zero)
+                return;
+            var foreground = PointerPoll.ForegroundWindow;
+            if (foreground == IntPtr.Zero ||
+                PointerPoll.ProcessIdOf(foreground) !=
+                    PointerPoll.CurrentProcessId ||
+                !PointerPoll.IsWithin(_topHwnd,
+                    PointerPoll.WindowUnderCursor()))
+                return;
+            if (!PointerPoll.TryClientPointAt(bridge, screenX, screenY,
+                    out var px, out var py))
+                return;
+            if (!BridgeDocPoint(px, py, out var anchorDoc))
+                return;
+            if (CanvasDipRect() is not { } dip)
+                return;
+            _wheelAccum += delta;
+            var steps = _wheelAccum / 120;
+            if (steps == 0)
+                return;
+            _wheelAccum -= steps * 120;
+            var current = (int)Math.Round(_magnification * 100);
+            var index = Array.IndexOf(MagnificationLadder, current);
+            if (index < 0)
+            {
+                // Off the ladder (not reachable through the menu
+                // or the wheel, but snap to the nearest rung
+                // rather than stall).
+                index = 0;
+                var best = double.MaxValue;
+                for (var i = 0; i < MagnificationLadder.Length; i++)
+                {
+                    var d = Math.Abs(MagnificationLadder[i] - current);
+                    if (d < best) { best = d; index = i; }
+                }
+            }
+            var next = Math.Clamp(index + steps, 0,
+                MagnificationLadder.Length - 1);
+            if (next == index)
+                return;
+            var dipX = px / dip.Scale - dip.X;
+            var dipY = py / dip.Scale - dip.Y;
+            CanvasTipCursor.Log(
+                $"wheel zoom {current}% -> {MagnificationLadder[next]}% " +
+                $"at doc {anchorDoc.X:0},{anchorDoc.Y:0}");
+            ApplyMagnification(MagnificationLadder[next] / 100.0,
+                anchorDoc, dipX, dipY, dip.Scale);
+        }
+        catch
+        {
+            // The wheel must never take the page down.
+        }
+    }
+
     // The poll: read the pointer's global state and feed the same
     // pipeline the bridge subclass feeds. Gates, all required
     // before anything is fed: (1) this app is the foreground
@@ -1862,6 +2056,7 @@ public partial class DocumentPage : ContentPage
         {
 #if WINDOWS
             TryInstallCursorManager();
+            TryInstallWheelHook();
 #endif
             if (_bridgePointer?.BridgeHwnd is not { } bridge ||
                 bridge == IntPtr.Zero)
@@ -1889,6 +2084,54 @@ public partial class DocumentPage : ContentPage
                 _pollLastPy = py;
                 _pollHasLast = true;
             }
+
+            // Batch 1: middle-button pan (see the header note).
+            // Runs before the left-button feed; while a pan is in
+            // progress the left feed is suspended for the tick, so
+            // the drag can never also select, carry or draw.
+            var midDown = PointerPoll.MiddleButtonDown;
+            if (_panning && (!midDown || !gated))
+            {
+                _panning = false;
+                CanvasTipCursor.Log(
+                    $"pan ended: view={_viewOffsetX:0},{_viewOffsetY:0}");
+            }
+            if (_panning)
+            {
+                if (hasPoint && CanvasDipRect() is { } panDip)
+                {
+                    var newOx = _panStartOffsetX -
+                        (px - _panStartPx) / panDip.Scale / _magnification;
+                    var newOy = _panStartOffsetY -
+                        (py - _panStartPy) / panDip.Scale / _magnification;
+                    if (newOx != _viewOffsetX || newOy != _viewOffsetY)
+                    {
+                        _viewOffsetX = newOx;
+                        _viewOffsetY = newOy;
+                        InvalidateCanvas();
+                        UpdateStatus();
+                    }
+                }
+                _pollPrevButtonDown = buttonDown;
+                _panPrevMidDown = midDown;
+                return;
+            }
+            if (midDown && !_panPrevMidDown && gated && over &&
+                _mouseDrag == MouseDrag.None && !_pressEpisode)
+            {
+                _panning = true;
+                _panStartPx = px;
+                _panStartPy = py;
+                _panStartOffsetX = _viewOffsetX;
+                _panStartOffsetY = _viewOffsetY;
+                CanvasTipCursor.Log(
+                    $"pan started at bridge {px},{py}: " +
+                    $"view={_viewOffsetX:0},{_viewOffsetY:0}");
+                _pollPrevButtonDown = buttonDown;
+                _panPrevMidDown = midDown;
+                return;
+            }
+            _panPrevMidDown = midDown;
 
             if (over)
             {
@@ -3125,6 +3368,7 @@ public partial class DocumentPage : ContentPage
         StatusLabel.Text =
             $"Last key: {_lastKey} · Cursor: {_cursor.X:0}, {_cursor.Y:0} · " +
             $"Step: {CursorStep:0} · Zoom: {_magnification * 100:0}% · " +
+            $"View: {_viewOffsetX:0}, {_viewOffsetY:0} · " +
             $"Grid: {settings.GridSpacing:0} pt · " +
             $"Points: {_livePoints.Count} · Strokes: {_document.StrokeCount} · " +
             $"Selection: {SelectionText()} · Layer: {_activeLayer}" +
@@ -3209,9 +3453,15 @@ public partial class DocumentPage : ContentPage
         var info = e.Info;
         canvas.Save();
         canvas.Scale((float)_magnification);
+        // Batch 1: the view offset — the visible document region
+        // starts at (_viewOffsetX, _viewOffsetY), not at the
+        // document origin.
+        canvas.Translate((float)-_viewOffsetX, (float)-_viewOffsetY);
 
         var docWidth = (float)(info.Width / _magnification);
         var docHeight = (float)(info.Height / _magnification);
+        var viewX = (float)_viewOffsetX;
+        var viewY = (float)_viewOffsetY;
         // Paper colour and grid come from Drawing Settings.
         var ds = DrawingSettings.Current;
         var bg = ds.DocumentBackground;
@@ -3221,7 +3471,7 @@ public partial class DocumentPage : ContentPage
                        (byte)(bg.Red * 255), (byte)(bg.Green * 255),
                        (byte)(bg.Blue * 255), (byte)(bg.Alpha * 255)),
                })
-            canvas.DrawRect(0, 0, docWidth, docHeight, paper);
+            canvas.DrawRect(viewX, viewY, docWidth, docHeight, paper);
 
         if (ds.ShowGrid)
         {
@@ -3235,10 +3485,14 @@ public partial class DocumentPage : ContentPage
                 StrokeWidth = 1f / (float)_magnification,
                 IsStroke = true,
             };
-            for (var x = step; x < docWidth; x += step)
-                canvas.DrawLine(x, 0, x, docHeight, grid);
-            for (var y = step; y < docHeight; y += step)
-                canvas.DrawLine(0, y, docWidth, y, grid);
+            // Grid lines sit on document multiples of the step,
+            // wherever the view has panned to.
+            var firstX = (float)(Math.Ceiling(_viewOffsetX / step) * step);
+            for (var x = firstX; x < viewX + docWidth; x += step)
+                canvas.DrawLine(x, viewY, x, viewY + docHeight, grid);
+            var firstY = (float)(Math.Ceiling(_viewOffsetY / step) * step);
+            for (var y = firstY; y < viewY + docHeight; y += step)
+                canvas.DrawLine(viewX, y, viewX + docWidth, y, grid);
         }
 
         using var border = new SKPaint
@@ -3246,7 +3500,8 @@ public partial class DocumentPage : ContentPage
             Color = new SKColor(160, 160, 160), IsStroke = true,
             StrokeWidth = 1.5f / (float)_magnification,
         };
-        canvas.DrawRect(0.5f, 0.5f, docWidth - 1, docHeight - 1, border);
+        canvas.DrawRect(viewX + 0.5f, viewY + 0.5f,
+            docWidth - 1, docHeight - 1, border);
 
         // Committed strokes, layer by layer in file order; hidden
         // layers do not render. Then the live stroke being key-clicked.
@@ -3382,7 +3637,8 @@ public partial class DocumentPage : ContentPage
         // ABSOLUTE SCREEN reference — "the cursor we swap out if
         // the cursor had an icon". Ninth pass: the cursor DOES
         // carry an icon now — the crosshair is a cursor resource
-        // (CursorResources.dll id 102) that the OS renders at the
+        // (exe-embedded id 217 since pass 10; it was
+        // CursorResources.dll id 102 in pass 9) that the OS renders at the
         // physical pointer, on top of the drawn brush tip, when
         // the CursorManager's selection is Crosshair. This
         // canvas-drawn crosshair is the SAME glyph (fixed 24 px
@@ -3402,8 +3658,8 @@ public partial class DocumentPage : ContentPage
         if (ms.ShowCrosshair && !_osCrosshairOnPoint)
         {
             const float arm = 12f; // fixed screen px; 24 px span
-            var cx = _cursor.X * (float)_magnification;
-            var cy = _cursor.Y * (float)_magnification;
+            var cx = (float)((_cursor.X - _viewOffsetX) * _magnification);
+            var cy = (float)((_cursor.Y - _viewOffsetY) * _magnification);
             using var halo = new SKPaint
             {
                 Color = new SKColor(255, 255, 255, 170), IsStroke = true,
@@ -3701,9 +3957,13 @@ public partial class DocumentPage : ContentPage
         {
             Color = new SKColor(200, 200, 205), IsAntialias = true,
         };
-        for (var v = 0.0; ; v += step)
+        // Batch 1: the ruler reads document coordinates through
+        // the view offset — ticks sit on document multiples of
+        // the step, labelled with the document value.
+        var firstV = Math.Floor(_viewOffsetX / step) * step;
+        for (var v = firstV; ; v += step)
         {
-            var x = (float)(v * _magnification);
+            var x = (float)((v - _viewOffsetX) * _magnification);
             if (x > width)
                 break;
             canvas.DrawLine(x, height - 7, x, height, tick);
@@ -3711,7 +3971,7 @@ public partial class DocumentPage : ContentPage
             var minor = step / 5;
             for (var m = 1; m < 5; m++)
             {
-                var mx = (float)((v + minor * m) * _magnification);
+                var mx = (float)((v + minor * m - _viewOffsetX) * _magnification);
                 if (mx > width)
                     break;
                 canvas.DrawLine(mx, height - 4, mx, height, tick);
@@ -3720,7 +3980,7 @@ public partial class DocumentPage : ContentPage
         using var edge = new SKPaint { Color = new SKColor(90, 90, 95), StrokeWidth = 1 };
         canvas.DrawLine(0, height - 0.5f, width, height - 0.5f, edge);
         // The cursor's document position, marked on the ruler.
-        var cx = (float)(_cursor.X * _magnification);
+        var cx = (float)((_cursor.X - _viewOffsetX) * _magnification);
         if (cx >= 0 && cx <= width)
         {
             using var marker = new SKPaint
@@ -3752,9 +4012,10 @@ public partial class DocumentPage : ContentPage
         {
             Color = new SKColor(200, 200, 205), IsAntialias = true,
         };
-        for (var v = 0.0; ; v += step)
+        var firstV = Math.Floor(_viewOffsetY / step) * step;
+        for (var v = firstV; ; v += step)
         {
-            var y = (float)(v * _magnification);
+            var y = (float)((v - _viewOffsetY) * _magnification);
             if (y > height)
                 break;
             canvas.DrawLine(width - 7, y, width, y, tick);
@@ -3764,7 +4025,7 @@ public partial class DocumentPage : ContentPage
             var minor = step / 5;
             for (var m = 1; m < 5; m++)
             {
-                var my = (float)((v + minor * m) * _magnification);
+                var my = (float)((v + minor * m - _viewOffsetY) * _magnification);
                 if (my > height)
                     break;
                 canvas.DrawLine(width - 4, my, width, my, tick);
@@ -3772,7 +4033,7 @@ public partial class DocumentPage : ContentPage
         }
         using var edge = new SKPaint { Color = new SKColor(90, 90, 95), StrokeWidth = 1 };
         canvas.DrawLine(width - 0.5f, 0, width - 0.5f, height, edge);
-        var cy = (float)(_cursor.Y * _magnification);
+        var cy = (float)((_cursor.Y - _viewOffsetY) * _magnification);
         if (cy >= 0 && cy <= height)
         {
             using var marker = new SKPaint
@@ -3836,14 +4097,14 @@ public partial class DocumentPage : ContentPage
     // island cursor. Pass 8's findings stand and are inherited
     // by CursorManager (CursorManager.cs), in short: (1)
     // InputSystemCursorShape has no None member, so custom
-    // cursors are Win32 resources — CursorResources.dll,
-    // resource-only, checked into the project, holding fully
-    // transparent / crosshair CURSOR resources (ids 101 / 102,
-    // neutral language), loaded with
-    // InputDesktopResourceCursor.CreateFromModule, the
-    // framework's own cursor type. (Id 1 at language 0x409
-    // returned 0x80070716, resource name not found; neutral-
-    // language ids succeed.) (2) UIElement.ProtectedCursor — a
+    // cursors are Win32 resources — in pass 9, a resource-only
+    // CursorResources.dll holding fully transparent / crosshair
+    // CURSOR resources (ids 101 / 102); since pass 10 they are
+    // embedded in the exe itself at ids 218 / 217 (the [100, 118]
+    // band loads as built-in cursors, and out-of-band ids in a
+    // side DLL throw 0x80070716 — see CursorManager.cs), loaded
+    // with InputDesktopResourceCursor.CreateFromModule, the
+    // framework's own cursor type. (2) UIElement.ProtectedCursor — a
     // protected property, set here by reflection on the canvas'
     // platform view with a verified readback — is NOT consulted
     // by this island (pass 8 measurement); it is still set, to

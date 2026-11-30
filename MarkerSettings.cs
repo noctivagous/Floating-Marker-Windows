@@ -197,8 +197,9 @@ public sealed class MarkerSettings : INotifyPropertyChanged
     // The drawn tip IS the cursor body in the hide-and-draw
     // regime (pass 8, user decision); a crosshair marks the exact
     // deposit point at its centre. Since pass 9 the crosshair is
-    // a real OS cursor (a resource in CursorResources.dll,
-    // managed by CursorManager) rendered over the drawn tip at
+    // a real OS cursor (a resource embedded in the exe since
+    // pass 10 — CursorResources.dll in pass 9 — managed by
+    // CursorManager) rendered over the drawn tip at
     // the physical pointer; this setting selects it: ON applies
     // the Crosshair cursor over the canvas, OFF applies the
     // transparent Blank. A canvas-drawn crosshair of the same
