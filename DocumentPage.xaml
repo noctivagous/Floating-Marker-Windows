@@ -128,6 +128,39 @@
                       HorizontalOptions="Start" />
             </Border>
 
+            <!-- Stage 3: the Drawing Settings edge-square rail (one
+                 square per section, FM order) on the canvas's right
+                 interior edge, and the interior section panel the
+                 squares open. Both sit above the drawers: the rail
+                 stays reachable whichever drawers are open. -->
+            <ScrollView x:Name="RailScroll" AutomationId="RailScroll"
+                        HorizontalOptions="End" VerticalOptions="Fill"
+                        WidthRequest="44" Margin="0,6,6,6"
+                        VerticalScrollBarVisibility="Never" />
+            <Border x:Name="SectionPanelDrawer" AutomationId="SectionPanelDrawer"
+                    HorizontalOptions="End" VerticalOptions="Fill"
+                    WidthRequest="348" Margin="0,0,50,0"
+                    BackgroundColor="#262628" Stroke="#5A5A5E" StrokeThickness="1"
+                    IsVisible="False">
+                <Grid RowDefinitions="Auto,*">
+                    <Grid ColumnDefinitions="*,Auto" Padding="10,8"
+                          BackgroundColor="#323234">
+                        <Label x:Name="SectionPanelTitle" AutomationId="SectionPanelTitle" Text=""
+                               TextColor="#F2F2F2" FontSize="13"
+                               FontAttributes="Bold" VerticalOptions="Center" />
+                        <Border x:Name="SectionPanelClose" Grid.Column="1"
+                                AutomationId="SectionPanelClose"
+                                BackgroundColor="#3A3A3C" Stroke="#66666A"
+                                StrokeThickness="1" Padding="8,3">
+                            <Label Text="✕" TextColor="#F2F2F2" FontSize="12" />
+                        </Border>
+                    </Grid>
+                    <ScrollView x:Name="SectionPanelScroll" Grid.Row="1"
+                                AutomationId="SectionPanelScroll">
+                        <Grid x:Name="SectionPanelHost" Padding="10" />
+                    </ScrollView>
+                </Grid>
+            </Border>
             <Border x:Name="MagnificationMenu" AutomationId="MagnificationMenu"
                     HorizontalOptions="End" VerticalOptions="Start"
                     WidthRequest="112" Margin="0,8,8,0" Padding="5"

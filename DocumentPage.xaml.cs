@@ -511,6 +511,18 @@ public partial class DocumentPage : ContentPage
             LayersWidth + 8, _layersOpen);
         _keyboardDrawer = new ShellParts.Drawer(KeyboardDrawer, ShellParts.DrawerEdge.Bottom,
             KeyboardHeight, _keyboardOpen);
+        // Stage 3: the Drawing Settings edge-square rail. The rail
+        // is built from the static section catalog (FM order); the
+        // section cards themselves are built lazily on first use —
+        // 17 sections of controls should not slow the window open.
+        _rail = new ShellParts.EdgeSquareRail(SectionCatalog, OnRailSelect);
+        RailScroll.Content = _rail.Root;
+        _sectionDrawer = new ShellParts.Drawer(SectionPanelDrawer,
+            ShellParts.DrawerEdge.Right, 356, open: false);
+        SectionPanelClose.GestureRecognizers.Add(new TapGestureRecognizer
+        {
+            Command = new Command(CloseSectionPanel),
+        });
         UpdateStatus();
         DrawingSettings.Current.PropertyChanged += OnDrawingSettingsChanged;
         MarkerSettings.Current.PropertyChanged += OnMarkerSettingsChanged;
@@ -4749,6 +4761,69 @@ public partial class DocumentPage : ContentPage
     private ShellParts.Drawer? _inkDrawer;
     private ShellParts.Drawer? _layersDrawer;
     private ShellParts.Drawer? _keyboardDrawer;
+
+    // ---------- Drawing Settings rail + section panel (stage 3) ----------
+
+    // FM's panel order, matching DrawingSettingsSections' AddSection
+    // calls (the layout assertions open every square and check the
+    // panel holds the card whose AutomationId is Section{Key}).
+    private static readonly (string Key, string Code, string Title)[] SectionCatalog =
+    {
+        ("Snapping", "SNAP", "SNAPPING:"),
+        ("Grid", "GRID", "GRID:"),
+        ("LineBowing", "BOW", "LINE BOWING:"),
+        ("CornerRounding", "CORN", "CORNER ROUNDING:"),
+        ("ShadingShapes", "SHAD", "SHADING SHAPES:"),
+        ("ShapeKeys", "KEYS", "SHAPE KEYS:"),
+        ("Perspective", "PRSP", "PERSPECTIVE:"),
+        ("DrawingDocument", "DOC", "DRAWING DOCUMENT:"),
+        ("NoisingOfLines", "NOIS", "NOISING OF LINES:"),
+        ("AnchorPoints", "ANCH", "ANCHOR POINTS:"),
+        ("LoadedObject", "LOAD", "LOADED OBJECT:"),
+        ("LiveCombinatorics", "COMB", "LIVE COMBINATORICS:"),
+        ("LiveReplication", "REPL", "LIVE REPLICATION:"),
+        ("BSpline", "BSPL", "B-SPLINE:"),
+        ("PaletteKeysExtra", "PAL", "PALETTE KEYS EXTRA:"),
+        ("StatusMessages", "STAT", "STATUS MESSAGES"),
+        ("Debug", "DBG", "DEBUG"),
+    };
+
+    private ShellParts.EdgeSquareRail? _rail;
+    private ShellParts.Drawer? _sectionDrawer;
+    private DrawingSettingsSections? _railSections;
+    private string? _openSectionKey;
+
+    private void OnRailSelect(string key)
+    {
+        if (_openSectionKey == key)
+        {
+            CloseSectionPanel();
+            return;
+        }
+        _railSections ??= new DrawingSettingsSections();
+        _railSections.RefreshAll();
+        var card = _railSections.Sections
+            .Select(s => s.View)
+            .FirstOrDefault(v => v.AutomationId == $"Section{key}");
+        if (card is null)
+            return;
+        if (card.Parent is Layout host)
+            host.Children.Remove(card);
+        SectionPanelHost.Children.Clear();
+        SectionPanelHost.Children.Add(card);
+        SectionPanelTitle.Text =
+            SectionCatalog.First(c => c.Key == key).Title.TrimEnd(':');
+        _openSectionKey = key;
+        _rail?.SetSelected(key);
+        _sectionDrawer?.SetOpen(true);
+    }
+
+    private void CloseSectionPanel()
+    {
+        _openSectionKey = null;
+        _rail?.SetSelected(null);
+        _sectionDrawer?.SetOpen(false);
+    }
 
     private void ToggleInkDrawer()
     {

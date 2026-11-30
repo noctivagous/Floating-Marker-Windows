@@ -36,16 +36,18 @@ public partial class App : Application
         if (_panelsOpened) return;
         _panelsOpened = true;
 
-        // First pass: only FM's two free-floating application panels are
-        // opened. Layers and the Keyboard Panel are interior drawers in the
-        // document window now; SVG XML Output and Debug remain in the
-        // catalog below but are not opened in the default layout.
+        // Only FM's Marker Settings strip is opened as a free
+        // floater. Layers and the Keyboard Panel are interior
+        // drawers in the document window, and since stage 3 the
+        // Drawing Settings live in the document window too, behind
+        // the edge-square rail — the shipped defaults are the
+        // laptop (single-window) arrangement. The Drawing Settings
+        // window still exists in the catalog for the multi-window
+        // arrangement; it just no longer opens by default. SVG XML
+        // Output and Debug likewise stay unopened.
         foreach (var p in PanelCatalog.All.Where(p =>
-                     p.Name is "Marker Settings" or "Drawing Settings"))
+                     p.Name is "Marker Settings"))
         {
-            // Drawing Settings (second pass) and Marker Settings
-            // (third pass) are real settings panels; the other panels
-            // still use the placeholder page.
             ContentPage page = p.Name switch
             {
                 "Drawing Settings" => new DrawingSettingsPage(),
