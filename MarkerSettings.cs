@@ -193,6 +193,23 @@ public sealed class MarkerSettings : INotifyPropertyChanged
         set => Set(ref _appliesToEntireStroke, value);
     }
 
+    // ---- Tip crosshair (pass 8) ----
+    // The drawn tip IS the cursor in the hide-and-draw regime
+    // (pass 8, user decision); a crosshair is overlaid on the tip,
+    // centred on its centre, to mark the exact deposit point. The
+    // user asked for the overlay and noted they may hide it in
+    // future, so it is a real setting, default ON, with a Switch
+    // in the Marker Settings strip ("Tip crosshair"). It lives in
+    // MarkerSettings because it is a property of the tip/cursor
+    // presentation, like the tip's shape, size and azimuth.
+    private bool _showCrosshair = true;
+
+    public bool ShowCrosshair
+    {
+        get => _showCrosshair;
+        set => Set(ref _showCrosshair, value);
+    }
+
     // ---- Representation mode (panel titlebar accessory in FM) ----
     // RepresentationMode: inkColorIsStrokeOnly / inkColorIsFillOnly /
     // inkColorIsStrokeAndFill / inkColorIsStrokeWithSeparateFill.

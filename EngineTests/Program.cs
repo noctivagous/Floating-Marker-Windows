@@ -464,6 +464,35 @@ Check("selection transform scales about the pivot and scales distances", () =>
         "the pivot itself does not move");
 });
 
+// ---- pass 8: end condition (regression) ----
+// The resolved spine of an open stroke must END exactly at the
+// last authored point (and start at the first): the engine side
+// of the "ending a stroke omits the last point" report. (The
+// commit-side half — materialising the trailing point at End —
+// lives in DocumentPage.FinishStroke and is covered by the
+// rig harness's saved-file diffs.)
+Check("resolved spine ends exactly at the last authored point (open, mixed, arc)", () =>
+{
+    void Ends(string label, CompositePath path)
+    {
+        var s = CompositeExpansion.ResolveCompositePath(path);
+        Assert(s.Count >= 2, $"{label}: at least two samples");
+        NearPoint(s[0], path.Points[0].Pos, 1e-9, $"{label} first sample");
+        NearPoint(s[^1], path.Points[^1].Pos, 1e-9, $"{label} last sample");
+    }
+    Ends("pure bspline x4", PathOf(false,
+        Pt("a", 200, 180), Pt("b", 320, 180), Pt("c", 320, 260), Pt("d", 240, 260)));
+    Ends("mixed F F G D", PathOf(false,
+        Pt("a", 200, 180), Pt("b", 320, 180),
+        Pt("c", 320, 260, PointKind.HardCorner),
+        Pt("d", 240, 260, PointKind.RoundedCorner)));
+    Ends("pure bspline x2", PathOf(false, Pt("a", 200, 180), Pt("b", 320, 260)));
+    Ends("arc triple", PathOf(false,
+        Pt("a", 100, 100, PointKind.HardCorner),
+        Pt("b", 180, 100, PointKind.ArcByThreeStart),
+        Pt("c", 260, 160, PointKind.ArcByThreeEnd)));
+});
+
 Console.WriteLine($"TESTS: {passed + failed} run, {passed} passed, {failed} failed");
 if (failures.Count > 0)
 {
@@ -471,3 +500,4 @@ if (failures.Count > 0)
     foreach (var failure in failures) Console.WriteLine($"  {failure}");
 }
 return failed == 0 ? 0 : 1;
+

@@ -277,6 +277,33 @@ public partial class MarkerSettingsPage : ContentPage
         angleRow.Add(angleFields);
         angleCol.Add(angleRow);
         tipContent.Add(angleCol);
+        // Tip crosshair toggle (pass 8): the crosshair overlaid on
+        // the drawn tip cursor can be hidden from here. Switch on
+        // the same line as its label, per the control-form rules.
+        var crosshairCol = new VerticalStackLayout { Spacing = 3 };
+        crosshairCol.Add(DimLabel("Cursor"));
+        var crosshairRow = new HorizontalStackLayout
+        {
+            Spacing = 5, VerticalOptions = LayoutOptions.Center,
+        };
+        var crosshairLabel = DimLabel("Tip crosshair");
+        crosshairLabel.AutomationId = "TipCrosshairLabel";
+        crosshairLabel.VerticalOptions = LayoutOptions.Center;
+        crosshairRow.Add(crosshairLabel);
+        var crosshairSwitch = new Switch
+        {
+            AutomationId = "TipCrosshairSwitch",
+            IsToggled = _m.ShowCrosshair,
+            VerticalOptions = LayoutOptions.Center,
+        };
+        crosshairSwitch.Toggled += (_, e) =>
+        {
+            if (!_updating) _m.ShowCrosshair = e.Value;
+        };
+        _refreshers.Add(() => crosshairSwitch.IsToggled = _m.ShowCrosshair);
+        crosshairRow.Add(crosshairSwitch);
+        crosshairCol.Add(crosshairRow);
+        tipContent.Add(crosshairCol);
         strip.Add(AddGroup("Marker Tip", tipContent));
 
         // ----- Paint -----

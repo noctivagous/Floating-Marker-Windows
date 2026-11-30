@@ -71,6 +71,16 @@
 		<None Remove="EngineTests\**\*" />
 	</ItemGroup>
 
+	<ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+		<!-- Pass 8: resource-only DLL holding one fully transparent
+		     CURSOR resource (id 1), loaded at runtime as the canvas'
+		     framework cursor (InputDesktopResourceCursor) so the
+		     arrow is hidden over the canvas in the hide-and-draw
+		     regime. Built once from blank.cur with rc/link; the
+		     binary is checked in next to this project file. -->
+		<None Include="BlankCursor.dll" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
 		<PackageReference Include="SkiaSharp.Views.Maui.Controls" Version="3.119.0" />

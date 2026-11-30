@@ -260,6 +260,21 @@ internal sealed class CanvasTipCursor
         SetCursor(LoadCursor(IntPtr.Zero, (IntPtr)32512)); // IDC_ARROW
     }
 
+    // Pass 8 verification support: the current global cursor
+    // handle, sampled IN-PROCESS. An external process's
+    // GetCursorInfo read the standard arrow over the canvas even
+    // in regimes where in-app sampling caught a different cursor
+    // (pass 7), so the hide-and-draw proof samples here, in the
+    // process that owns the window.
+    public static IntPtr CurrentCursorHandle()
+    {
+        var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
+        return GetCursorInfo(ref info) ? info.Cursor : IntPtr.Zero;
+    }
+
+    public static IntPtr ArrowCursorHandle() =>
+        LoadCursor(IntPtr.Zero, (IntPtr)32512); // IDC_ARROW
+
     public static CanvasTipCursor? Install(IntPtr topHwnd,
         Func<(double X, double Y, double Width, double Height)?> canvasClientRectPx)
     {
