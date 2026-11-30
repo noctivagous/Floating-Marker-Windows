@@ -395,6 +395,99 @@ Check("a single sample is a dab: the tip's own outline", () =>
     Near(bounds.MidX, 50, 0.6, "dab centred on the point");
 });
 
+Check("closed rectangle sweep covers the closing edge (seam regression)", () =>
+{
+    // Pass 13 seam fix. The shape-tool rectangle's record: four
+    // hard corners, line segments, closed. The resolved spine is
+    // the four corners as an OPEN polyline (ResolveCompositePath
+    // strips the sample duplicating the first point), and
+    // BrushSamples resamples that polyline — so the sweep itself
+    // must join last-to-first, or the closing edge carries no
+    // stamps and renders with a gap. (DocStroke.BrushSamples feeds
+    // BuildOutline exactly this way: resampled spine, per-sample
+    // tip properties.)
+    var path = PathOf(true,
+        Pt("a", 40, 200, PointKind.HardCorner, SegmentKind.Line),
+        Pt("b", 220, 200, PointKind.HardCorner, SegmentKind.Line),
+        Pt("c", 220, 310, PointKind.HardCorner, SegmentKind.Line),
+        Pt("d", 40, 310, PointKind.HardCorner, SegmentKind.Line));
+    var spine = CompositeExpansion.ResolveCompositePath(path);
+    var samples = TipSweep.ResampleByDistance(spine, 2.5)
+        .Select(p => new StrokeSample(p, 5, 1, 0, TipShape.Rectangle)).ToList();
+    static bool Covers(SKPath outline, double x, double y)
+    {
+        using var probe = new SKPath();
+        probe.AddRect(new SKRect((float)(x - 0.75), (float)(y - 0.75),
+            (float)(x + 0.75), (float)(y + 0.75)));
+        using var hit = new SKPath();
+        return outline.Op(probe, SKPathOp.Intersect, hit) && !hit.IsEmpty;
+    }
+    var closedOutline = TipSweep.BuildOutline(samples, closed: true);
+    foreach (var y in new[] { 227.5, 255.0, 282.5 })
+        Assert(Covers(closedOutline, 40, y), $"closing edge covered at (40,{y})");
+    Assert(Covers(closedOutline, 130, 200), "top edge covered at its midpoint");
+    Assert(!Covers(closedOutline, 70, 255), "interior stays empty (outline, not fill)");
+    var openOutline = TipSweep.BuildOutline(samples, closed: false);
+    Assert(!Covers(openOutline, 40, 255),
+        "control: without the closed join the closing edge gaps");
+    // Rasterised, as the canvas draws it: the Op-based probes
+    // above interpret the path geometrically and masked a real
+    // raster bug — the union's inner contour winds the SAME way
+    // as the outer, so under a Winding fill the closed ring's
+    // hole paints solid. The outline's EvenOdd fill type is what
+    // the rasteriser must see: band painted, hole empty.
+    static bool Painted(SKPath outline, int x, int y)
+    {
+        using var bmp = new SKBitmap(260, 340);
+        using var canvas = new SKCanvas(bmp);
+        canvas.Clear(SKColors.White);
+        using var paint = new SKPaint { Color = SKColors.Black, IsAntialias = false };
+        canvas.DrawPath(outline, paint);
+        canvas.Flush();
+        return bmp.GetPixel(x, y) == SKColors.Black;
+    }
+    Assert(Painted(closedOutline, 40, 255), "raster: closing edge painted");
+    Assert(Painted(closedOutline, 130, 200), "raster: top edge painted");
+    Assert(!Painted(closedOutline, 130, 255),
+        "raster: the ring's hole stays empty (EvenOdd fill)");
+    Assert(!Painted(openOutline, 40, 255), "raster control: open outline gaps at the seam");
+});
+
+Check("closed sweep joins the last sample back to the first (seam regression)", () =>
+{
+    // The smooth-closed case at the sweep's own level: a uniform
+    // ring of samples (what a closed spline's resampled spine
+    // hands BuildOutline) — every consecutive pair is one step
+    // apart, and the last-to-first pair is a step like any other.
+    // Without the closed join that one step is the only gap in
+    // the ring. (Deterministic by construction: 10-degree steps
+    // on r=60 put the seam midpoint ~5.2 from the nearest stamp
+    // centres, beyond the 3pt tip radius.)
+    var samples = new List<StrokeSample>();
+    for (var deg = 0; deg < 360; deg += 10)
+    {
+        var a = deg * Math.PI / 180;
+        samples.Add(new StrokeSample(
+            new Vec2(200 + 60 * Math.Cos(a), 200 + 60 * Math.Sin(a)),
+            6, 6, 0, TipShape.Ellipse));
+    }
+    var seamMid = new Vec2(
+        (samples[0].Location.X + samples[^1].Location.X) / 2,
+        (samples[0].Location.Y + samples[^1].Location.Y) / 2);
+    static bool Covers(SKPath outline, Vec2 p)
+    {
+        using var probe = new SKPath();
+        probe.AddRect(new SKRect((float)(p.X - 0.75), (float)(p.Y - 0.75),
+            (float)(p.X + 0.75), (float)(p.Y + 0.75)));
+        using var hit = new SKPath();
+        return outline.Op(probe, SKPathOp.Intersect, hit) && !hit.IsEmpty;
+    }
+    Assert(Covers(TipSweep.BuildOutline(samples, closed: true), seamMid),
+        $"seam step midpoint covered ({seamMid.X:0.#},{seamMid.Y:0.#})");
+    Assert(!Covers(TipSweep.BuildOutline(samples, closed: false), seamMid),
+        "control: without the closed join the seam step gaps");
+});
+
 Check("arc deposit triple resolves on its circle and re-resolves after a point move", () =>
 {
     // The fifth-pass deposit gesture builds exactly this record: a
@@ -562,6 +655,139 @@ Check("shape in quad: inscribed ellipse maps through the homography", () =>
     Assert(Shapes.ShapeInQuadEllipse(
         new Vec2(0, 0), new Vec2(50, 0), new Vec2(100, 0), new Vec2(0, 0)).Count == 0,
         "degenerate quad deposits nothing");
+});
+
+// ---- ink (pass 13): FMInk serialisation + fill geometry ----
+
+Check("fmkr FMInk record round-trips every representation x paint combination", () =>
+{
+    var reps = new[]
+    {
+        RepresentationModeNames.StrokeOnly, RepresentationModeNames.FillOnly,
+        RepresentationModeNames.StrokeAndFill, RepresentationModeNames.SeparateFill,
+    };
+    foreach (var rep in reps)
+    foreach (var mode in Enum.GetValues<PaintFillModeKind>())
+    {
+        var ink = new DocInk
+        {
+            StrokeColor = new SKColor(0x24, 0x6B, 0xFD),
+            FillColor = new SKColor(0xD6, 0x45, 0x41),
+            RepresentationMode = rep,
+            PaintFillMode = mode,
+            GradientEndColor = new SKColor(0xC9, 0x97, 0x00),
+            GradientAngle = 35,
+            NoiseAmount = 0.35,
+            HatchingSpacing = 6.5,
+            HatchingRotation = 120,
+            HatchingLineWidth = 1.75,
+            PatternKind = "grid",
+            PatternScale = 18,
+        };
+        var element = InkXml.BuildFmInkElement(ink, "uniformPath");
+        var parsed = InkXml.ParseFmInkElement(element, out var tip);
+        Assert(parsed is not null, "record parses");
+        Assert(tip == "uniformPath", "brush tip raw survives");
+        Assert(parsed!.Matches(ink), $"{rep}/{mode} round-trips exactly");
+        // FM's own three attributes are present in FM's spellings.
+        Assert((string?)element.Attribute("representationMode") ==
+               RepresentationModeNames.ToFmRaw(rep), "FM representation raw value");
+        Assert((string?)element.Attribute("mainColor") == "rgb(36,107,253)",
+            "main colour in FM rgb() form");
+    }
+    // FM-written records (no paintFillMode / secondColor /
+    // FMFillSettings) parse with the port's defaults for the rest.
+    var fmElement = new System.Xml.Linq.XElement(
+        System.Xml.Linq.XName.Get("FMInk", "http://www.noctivagous.com/fmkr/"),
+        new System.Xml.Linq.XAttribute("brushTip", "rectangle"),
+        new System.Xml.Linq.XAttribute("mainColor", "rgb(10,20,30)"),
+        new System.Xml.Linq.XAttribute("representationMode", "inkColorIsFillOnly"));
+    var fmInk = InkXml.ParseFmInkElement(fmElement, out var fmTip);
+    Assert(fmInk is not null && fmTip == "rectangle", "FM record parses");
+    Assert(fmInk!.StrokeColor == new SKColor(10, 20, 30), "FM main colour");
+    Assert(fmInk.RepresentationMode == RepresentationModeNames.FillOnly, "FM mode maps");
+    Assert(fmInk.PaintFillMode == PaintFillModeKind.Solid, "unwritten mode defaults to solid");
+    Assert(InkXml.ParseFmInkElement(null, out _) is null, "absent record stays absent");
+});
+
+Check("hatch lines: spacing and rotation are document-space measures", () =>
+{
+    var bounds = new SKRect(0, 0, 100, 80);
+    var horizontal = FillGeometry.HatchLines(bounds, 4, 0);
+    // Lines at every 4 pt across the 80 pt height: offsets -40..40.
+    Assert(horizontal.Count == 21, $"4 pt spacing over 80 pt: {horizontal.Count} lines");
+    foreach (var (a, b) in horizontal)
+    {
+        Near(a.Y, b.Y, 1e-9, "0-degree lines are horizontal");
+    }
+    var ys = horizontal.Select(l => l.A.Y).OrderBy(y => y).ToList();
+    for (var i = 1; i < ys.Count; i++)
+        Near(ys[i] - ys[i - 1], 4, 1e-9, "perpendicular spacing is 4");
+    var diagonal = FillGeometry.HatchLines(bounds, 4, 45);
+    Assert(diagonal.Count > 21, "45 degrees spans the diagonal range");
+    foreach (var (a, b) in diagonal)
+        Near((b.Y - a.Y) / (b.X - a.X), 1, 1e-9, "45-degree slope");
+    // Perpendicular distance between adjacent 45-degree lines.
+    var sorted = diagonal.OrderBy(l => l.A.X - l.A.Y).ToList();
+    var d = Math.Abs(sorted[1].A.X - sorted[1].A.Y - (sorted[0].A.X - sorted[0].A.Y)) / Math.Sqrt(2);
+    Near(d, 4, 1e-9, "45-degree perpendicular spacing is 4");
+    Assert(FillGeometry.HatchLines(bounds, 0, 45).Count == 0, "zero spacing rejected");
+});
+
+Check("pattern centres tile the bounds at the scale pitch", () =>
+{
+    var centres = FillGeometry.PatternCentres(new SKRect(0, 0, 100, 80), 12);
+    Assert(centres.Count == 8 * 7, $"12 pt pitch over 100x80: {centres.Count}");
+    NearPoint(centres[0], new Vec2(6, 6), 1e-9, "first centre at half pitch");
+    Near(centres[1].X - centres[0].X, 12, 1e-9, "pitch in x");
+});
+
+Check("noise speckles are deterministic and amount-scaled", () =>
+{
+    var bounds = new SKRect(0, 0, 100, 80);
+    var a = FillGeometry.NoiseSpeckles(bounds, 0.5, 1234);
+    var b = FillGeometry.NoiseSpeckles(bounds, 0.5, 1234);
+    Assert(a.Count == b.Count && a.Count == 800, $"count at 0.5: {a.Count}");
+    for (var i = 0; i < a.Count; i++)
+        Assert(a[i] == b[i], "same seed, same field");
+    var c = FillGeometry.NoiseSpeckles(bounds, 0.5, 99);
+    Assert(c.Where((s, i) => s != a[i]).Any(), "different seed, different field");
+    Assert(FillGeometry.NoiseSpeckles(bounds, 0, 1).Count == 0, "zero amount, no speckles");
+    foreach (var (rect, shade) in a)
+    {
+        Assert(rect.Left >= 0 && rect.Top >= 0 && rect.Right <= 100 && rect.Bottom <= 80,
+            "speckles stay in bounds");
+        Assert(shade >= 0 && shade < 1, "shade in range");
+        Assert(rect.Width >= 0.99f && rect.Width <= 3.01f,
+            "side 1..3, as FM's commented code (float storage tolerance)");
+    }
+});
+
+Check("alternate palettes follow FM's segment formulas", () =>
+{
+    var baseColor = new SKColor(100, 150, 200);
+    var shades = AlternatePalettes.PaletteFor(PaletteModeKind.Shades, baseColor);
+    Assert(shades[0] == baseColor, "shade 0 is the colour (0% black)");
+    Assert(shades[10] == SKColors.Black, "shade 10 is black (100% black)");
+    Assert(shades[5] == new SKColor(50, 75, 100), "shade 5 blends halfway to black");
+    var tints = AlternatePalettes.PaletteFor(PaletteModeKind.Tints, baseColor);
+    Assert(tints[10] == SKColors.White, "tint 10 is white");
+    Assert(tints[5] == new SKColor(178, 202, 228), "tint 5 blends halfway to white");
+    var tones = AlternatePalettes.PaletteFor(PaletteModeKind.Tones, baseColor);
+    Assert(tones[10] == new SKColor(128, 128, 128), "tone 10 is gray");
+    var gray = AlternatePalettes.PaletteFor(PaletteModeKind.Grayscale, baseColor);
+    Assert(gray[0] == SKColors.Black && gray[10] == SKColors.White, "grayscale ramp");
+    Assert(gray[5] == new SKColor(128, 128, 128), "grayscale midpoint");
+    var hues = AlternatePalettes.PaletteFor(PaletteModeKind.BasicHues, baseColor);
+    Assert(hues[0] == SKColor.FromHsv(0, 50, 50), "hue 0 at FM's 0.5 sat/brightness");
+    Assert(hues[5] == SKColor.FromHsv(180, 50, 50), "hue 5 is halfway round");
+    var variations = AlternatePalettes.PaletteFor(PaletteModeKind.Variations, baseColor);
+    var mid = variations[5];
+    Assert(Math.Abs(mid.Red - baseColor.Red) <= 1 &&
+           Math.Abs(mid.Green - baseColor.Green) <= 1 &&
+           Math.Abs(mid.Blue - baseColor.Blue) <= 1,
+        "variation 5 is the colour itself (HSV round trip)");
+    Assert(variations[0] != variations[10], "variations vary");
 });
 
 Console.WriteLine($"TESTS: {passed + failed} run, {passed} passed, {failed} failed");

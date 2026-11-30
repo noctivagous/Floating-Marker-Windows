@@ -40,7 +40,9 @@ namespace FloatingMarkerWindows;
 //   Z  Undo (when not drawing; while drawing Z erases the last point,
 //      as on NibGlider's spline board)   X  Redo
 //   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y  Undo / Redo
-//   Ctrl+S  Save .fmkr    Ctrl+O  Open .fmkr
+//   Ctrl+S  Save .fmkr (direct once the document is named;
+//           Save-As picker only while it is still Untitled)
+//   Ctrl+Shift+S  Save As .fmkr    Ctrl+O  Open .fmkr
 //
 // Selection & editing keys (fifth pass). FM's own bindings, from
 // keyboardMappingsDescriptions.plist: keycode 48 (Tab) is Select
@@ -336,13 +338,25 @@ public partial class DocumentPage : ContentPage
     // only bound is this sanity clamp (replaces the 1200x900 page
     // clamp the fixed-page model used).
     private const double DocBound = 100000;
-    private const double InkTrayHeight = 104;
+    private const double InkTrayHeight = 182;
     private const double LayersWidth = 292;
     private const double KeyboardHeight = 196;
 
     private readonly Dictionary<string, Border> _keyViews = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Border> _chipViews = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Border> _swatchViews = new(StringComparer.Ordinal);
+    // Ink Tray (pass 13) views, rebuilt by RefreshTray as the ink
+    // state changes: the colour row's swatches and the per-mode
+    // settings row. Segmented strips register their segment borders
+    // here by strip name for selection repainting.
+    private HorizontalStackLayout? _traySwatchRow;
+    private HorizontalStackLayout? _traySettingsRow;
+    private Label? _trayColorLabel;
+    private readonly Dictionary<string, List<Border>> _trayStrips = new();
+    private readonly List<Border> _traySwatchViews = new();
+    // True while the page loads a selection's ink into
+    // MarkerSettings: the facet applier must not treat the load as
+    // a user edit (no undo snapshot, no re-application).
+    private bool _syncingInk;
     private readonly Dictionary<string, Border> _layerViews = new(StringComparer.Ordinal);
     private readonly Dictionary<int, Border> _magnificationViews = new();
 
@@ -443,7 +457,6 @@ public partial class DocumentPage : ContentPage
             ? binding.PaletteSegment
             : null;
     private string? _currentFilePath;
-    private string _inkColorName = "Black";
     private bool _inkOpen = true;
     private bool _layersOpen = true;
     private bool _keyboardOpen = true;
@@ -516,6 +529,7 @@ public partial class DocumentPage : ContentPage
     {
         AddChip("Open", "OpenChip", () => _ = OpenDocumentAsync());
         AddChip("Save", "SaveChip", () => _ = SaveDocumentAsync());
+        AddChip("Save As", "SaveAsChip", () => _ = SaveDocumentAsAsync());
         AddChip("Ink Tray · K", "InkTrayChip",
             () => HandleKeyClick(new KeyStroke("K", false, false), KeySource.Control, false));
         AddChip("Layers · L", "LayersChip",
@@ -596,47 +610,401 @@ public partial class DocumentPage : ContentPage
 
     // ---------- interior drawer content ----------
 
-    private void BuildInkTray()
+    // ---------- the Ink Tray (pass 13) ----------
+    // FM's Paint/Fill Mode Tray (FMPaintFillModeTrayPanel): a
+    // representation-mode segmented control, a paint-fill-mode
+    // segmented control, and a tab view with one tab per paint
+    // mode carrying that mode's settings. FM's own tray is
+    // unfinished (the noise/pattern/hatching/2nd-color tabs are
+    // empty in the XIB; the fill rendering behind them is mostly
+    // unwritten) — this build retains its structure and completes
+    // the functionality, per the user's standing direction.
+    // Control forms follow the standing rules: N-way choices are
+    // segmented strips on one line with their label; numbers are
+    // steppers (the document window stays free of text entries, so
+    // the key-click capture never has to arbitrate with a text
+    // field — the floater panels carry the entries).
+    private static readonly (string Name, string Hex)[] TrayPresetColors =
     {
-        foreach (var (name, color) in new[]
-                 {
-                     ("Black", "#202020"), ("Blue", "#246BFD"), ("Red", "#D64541"),
-                     ("Green", "#2E9E5B"), ("Gold", "#C99700"),
-                 })
+        ("Black", "#000000"), ("Blue", "#246BFD"), ("Red", "#D64541"),
+        ("Green", "#2E9E5B"), ("Gold", "#C99700"), ("White", "#FFFFFF"),
+    };
+
+    private const double TrayLabelWidth = 86;
+
+    private static Label TrayRowLabel(string text, bool title = false) => new()
+    {
+        Text = text,
+        TextColor = title ? Colors.White : Color.FromArgb("#C9C9CC"),
+        FontSize = title ? 13 : 11,
+        FontAttributes = title ? FontAttributes.Bold : FontAttributes.None,
+        WidthRequest = TrayLabelWidth,
+        VerticalOptions = LayoutOptions.Center,
+    };
+
+    // One segmented strip (FM's NCTSegmentedControl form): segments
+    // on one line, the selected one in the accent colour. Segments
+    // register under `stripName` so RefreshTray can repaint the
+    // selection from state (the strip is a view of MarkerSettings,
+    // never its own source of truth).
+    private HorizontalStackLayout TrayStrip(
+        string stripName, string idPrefix, IReadOnlyList<string> labels,
+        Action<int> onSelect, double fontSize = 11)
+    {
+        var row = new HorizontalStackLayout { Spacing = 0 };
+        var segments = new List<Border>();
+        for (var i = 0; i < labels.Count; i++)
         {
-            var swatch = new Border
+            var index = i;
+            var segment = new Border
             {
-                AutomationId = $"InkSwatch{name}",
-                WidthRequest = 28,
-                HeightRequest = 28,
-                BackgroundColor = Color.FromArgb(color),
-                Stroke = Colors.Transparent,
-                StrokeThickness = 2,
+                AutomationId = $"{idPrefix}{index}",
+                BackgroundColor = ControlBackground,
+                Stroke = Color.FromArgb("#5A5A5E"),
+                StrokeThickness = 1,
+                Padding = new Thickness(8, 4),
+                Content = new Label
+                {
+                    Text = labels[i],
+                    TextColor = Colors.White,
+                    FontSize = fontSize,
+                    VerticalOptions = LayoutOptions.Center,
+                },
             };
-            SemanticProperties.SetDescription(swatch, $"Ink {name}");
-            var capturedName = name;
-            var capturedColor = color;
-            swatch.GestureRecognizers.Add(new TapGestureRecognizer
+            SemanticProperties.SetDescription(segment, labels[i]);
+            segment.GestureRecognizers.Add(new TapGestureRecognizer
+            {
+                Command = new Command(() => onSelect(index)),
+            });
+            segments.Add(segment);
+            row.Add(segment);
+        }
+        _trayStrips[stripName] = segments;
+        return row;
+    }
+
+    private void PaintTrayStrip(string stripName, int selected)
+    {
+        if (!_trayStrips.TryGetValue(stripName, out var segments)) return;
+        for (var i = 0; i < segments.Count; i++)
+            segments[i].BackgroundColor =
+                i == selected ? ChipSelectedBackground : ControlBackground;
+    }
+
+    // A numeric stepper on one line: label, minus, value, plus —
+    // tap borders, like the palette segments.
+    private View TrayStepper(string id, string label, Func<string> text,
+        Action<double> step, double delta)
+    {
+        var valueLabel = new Label
+        {
+            AutomationId = $"{id}Value",
+            Text = text(),
+            TextColor = Colors.White,
+            FontSize = 12,
+            WidthRequest = 44,
+            HorizontalTextAlignment = TextAlignment.Center,
+            VerticalOptions = LayoutOptions.Center,
+        };
+        SemanticProperties.SetDescription(valueLabel, label);
+        Border Step(string suffix, string glyph, double signed)
+        {
+            var border = new Border
+            {
+                AutomationId = $"{id}{suffix}",
+                BackgroundColor = ControlBackground,
+                Stroke = Color.FromArgb("#5A5A5E"),
+                StrokeThickness = 1,
+                Padding = new Thickness(7, 2),
+                Content = new Label
+                {
+                    Text = glyph, TextColor = Colors.White, FontSize = 12,
+                    VerticalOptions = LayoutOptions.Center,
+                },
+            };
+            SemanticProperties.SetDescription(border, $"{label} {glyph}");
+            border.GestureRecognizers.Add(new TapGestureRecognizer
             {
                 Command = new Command(() =>
                 {
-                    _inkColorName = capturedName;
-                    InkTrayDetail.Text = $"{capturedName} ink · Rectangle marker";
-                    RefreshSwatches();
-                    UpdateStatus();
+                    step(signed);
+                    valueLabel.Text = text();
                 }),
             });
-            _swatchViews[capturedName] = swatch;
-            InkSwatches.Add(swatch);
-            _ = capturedColor;
+            return border;
         }
-        RefreshSwatches();
+        var row = new HorizontalStackLayout { Spacing = 4 };
+        row.Add(new Label
+        {
+            Text = label, TextColor = Color.FromArgb("#C9C9CC"), FontSize = 11,
+            VerticalOptions = LayoutOptions.Center,
+        });
+        row.Add(Step("Minus", "−", -delta));
+        row.Add(valueLabel);
+        row.Add(Step("Plus", "+", delta));
+        return row;
     }
 
-    private void RefreshSwatches()
+    private Border TraySwatch(string id, SKColor color, double size, Action onTap)
     {
-        foreach (var (name, swatch) in _swatchViews)
-            swatch.Stroke = name == _inkColorName ? Colors.White : Colors.Transparent;
+        var swatch = new Border
+        {
+            AutomationId = id,
+            WidthRequest = size,
+            HeightRequest = size,
+            BackgroundColor = new Color(
+                color.Red / 255f, color.Green / 255f,
+                color.Blue / 255f, color.Alpha / 255f),
+            Stroke = Colors.Transparent,
+            StrokeThickness = 2,
+        };
+        SemanticProperties.SetDescription(swatch,
+            $"Colour {color.Red},{color.Green},{color.Blue}");
+        swatch.GestureRecognizers.Add(new TapGestureRecognizer
+        {
+            Command = new Command(onTap),
+        });
+        _traySwatchViews.Add(swatch);
+        return swatch;
+    }
+
+    private void BuildInkTray()
+    {
+        var m = MarkerSettings.Current;
+        // Row 0: title + representation strip (FM's four modes).
+        var row0 = new HorizontalStackLayout { Spacing = 6 };
+        row0.Add(TrayRowLabel("Ink Tray", title: true));
+        row0.Add(TrayStrip("Representation", "RepSeg",
+            new[] { "Stroke", "Fill", "Stroke + Fill", "Separate Fill" },
+            i => m.RepresentationMode = i switch
+            {
+                1 => RepresentationModeNames.FillOnly,
+                2 => RepresentationModeNames.StrokeAndFill,
+                3 => RepresentationModeNames.SeparateFill,
+                _ => RepresentationModeNames.StrokeOnly,
+            }));
+        InkTrayStack.Add(row0);
+
+        // Row 1: paint-fill-mode strip (FM's five modes).
+        var row1 = new HorizontalStackLayout { Spacing = 6 };
+        row1.Add(TrayRowLabel("Paint"));
+        row1.Add(TrayStrip("PaintMode", "PaintSeg",
+            new[] { "Solid", "Gradient", "Noise", "Hatching", "Pattern" },
+            i => m.PaintFillMode = (PaintFillModeKind)i));
+        InkTrayStack.Add(row1);
+
+        // Row 2: the colour row. Its label follows FM's tray
+        // (stroke color / fill color / fill-stroke color); in the
+        // separate-fill mode the row sets the FILL colour, in every
+        // other mode the main colour. When a palette mode other
+        // than Widths is chosen below, this row becomes that
+        // palette's eleven swatches.
+        var row2 = new HorizontalStackLayout { Spacing = 6 };
+        _trayColorLabel = TrayRowLabel("Stroke colour");
+        row2.Add(_trayColorLabel);
+        _traySwatchRow = new HorizontalStackLayout { Spacing = 7 };
+        row2.Add(_traySwatchRow);
+        InkTrayStack.Add(row2);
+
+        // Row 3: the per-paint-mode settings (FM's tab view).
+        _traySettingsRow = new HorizontalStackLayout { Spacing = 10 };
+        var row3 = new HorizontalStackLayout { Spacing = 6 };
+        row3.Add(TrayRowLabel("Settings"));
+        row3.Add(_traySettingsRow);
+        InkTrayStack.Add(row3);
+
+        // Row 4: palette mode (FM: NCTWidthPaletteMode, gated by
+        // the "color arrays" switch in Drawing Settings' Palette
+        // Keys Extra; FM's modifier-held doubling of the width
+        // palette is expressed here as an explicit strip, and
+        // FM's segment action for alternate modes — never
+        // implemented on the Mac — is completed: a tap applies
+        // the colour).
+        var row4 = new HorizontalStackLayout { Spacing = 6 };
+        row4.Add(TrayRowLabel("Palette"));
+        row4.Add(TrayStrip("PaletteMode", "PaletteSeg",
+            new[] { "Widths", "Gray", "Shades", "Tints", "Tones", "Hues", "Variations" },
+            i => m.PaletteMode = (PaletteModeKind)i, fontSize: 10));
+        InkTrayStack.Add(row4);
+
+        RefreshTray();
+    }
+
+    // The colour the tray's colour row reads and writes: the fill
+    // colour in separate-fill mode, the main colour otherwise
+    // (FM's rule — in separate mode the tray's colour segment is
+    // labelled "fill color" and the stroke colour stays with
+    // Marker Settings' Paint well).
+    private bool TrayTargetsFill =>
+        MarkerSettings.Current.RepresentationMode == RepresentationModeNames.SeparateFill;
+
+    private SKColor TrayTargetColor
+    {
+        get => FmkrFile.ToSk(TrayTargetsFill
+            ? MarkerSettings.Current.FillColor
+            : MarkerSettings.Current.InkColor);
+    }
+
+    private void SetTrayTargetColor(SKColor color)
+    {
+        var m = MarkerSettings.Current;
+        var maui = new Color(
+            color.Red / 255f, color.Green / 255f,
+            color.Blue / 255f, color.Alpha / 255f);
+        if (TrayTargetsFill) m.FillColor = maui;
+        else m.InkColor = maui;
+    }
+
+    // The base colour for an alternate palette: the first selected
+    // stroke's target colour when a selection exists (FM computes
+    // from colorBasedOnSelectedOrCurrentStroke), else the current.
+    private SKColor PaletteBaseColor()
+    {
+        if (_selection.Count > 0 && _mode == EditMode.Selected)
+        {
+            var first = SelectionInOrder()[0];
+            var ink = _document.Layers[first.Layer].Strokes[first.Stroke].Ink;
+            return TrayTargetsFill ? ink.FillColor : ink.StrokeColor;
+        }
+        return TrayTargetColor;
+    }
+
+    private void RefreshTray()
+    {
+        var m = MarkerSettings.Current;
+        PaintTrayStrip("Representation", m.RepresentationMode switch
+        {
+            RepresentationModeNames.FillOnly => 1,
+            RepresentationModeNames.StrokeAndFill => 2,
+            RepresentationModeNames.SeparateFill => 3,
+            _ => 0,
+        });
+        PaintTrayStrip("PaintMode", (int)m.PaintFillMode);
+        PaintTrayStrip("PaletteMode", (int)m.PaletteMode);
+        if (_trayColorLabel is not null)
+            _trayColorLabel.Text = m.RepresentationMode switch
+            {
+                RepresentationModeNames.FillOnly => "Fill colour",
+                RepresentationModeNames.StrokeAndFill => "Fill/Stroke colour",
+                RepresentationModeNames.SeparateFill => "Fill colour",
+                _ => "Stroke colour",
+            };
+        RefreshTraySwatches();
+        RefreshTraySettings();
+    }
+
+    private void RefreshTraySwatches()
+    {
+        if (_traySwatchRow is null) return;
+        _traySwatchRow.Clear();
+        _traySwatchViews.Clear();
+        var m = MarkerSettings.Current;
+        var target = TrayTargetColor;
+        if (m.PaletteMode == PaletteModeKind.Widths ||
+            !DrawingSettings.Current.ColorArraysOn)
+        {
+            foreach (var (name, hex) in TrayPresetColors)
+            {
+                var captured = hex;
+                var swatch = TraySwatch($"InkSwatch{name}",
+                    FmkrFile.ToSk(Color.FromArgb(hex)), 26,
+                    () => SetTrayTargetColor(FmkrFile.ToSk(Color.FromArgb(captured))));
+                if (FmkrFile.ToSk(Color.FromArgb(hex)) == target)
+                    swatch.Stroke = Colors.White;
+                _traySwatchRow.Add(swatch);
+            }
+            return;
+        }
+        var palette = AlternatePalettes.PaletteFor(m.PaletteMode, PaletteBaseColor());
+        for (var i = 0; i < palette.Length; i++)
+        {
+            var captured = palette[i];
+            var swatch = TraySwatch($"PaletteSwatch{i}", captured, 20,
+                () => SetTrayTargetColor(captured));
+            if (captured == target)
+                swatch.Stroke = Colors.White;
+            _traySwatchRow.Add(swatch);
+        }
+    }
+
+    private void RefreshTraySettings()
+    {
+        if (_traySettingsRow is null) return;
+        _traySettingsRow.Clear();
+        var m = MarkerSettings.Current;
+        switch (m.PaintFillMode)
+        {
+            case PaintFillModeKind.Solid:
+                _traySettingsRow.Add(new Label
+                {
+                    AutomationId = "TrayDetail",
+                    Text = $"{InkColorDisplayName(TrayTargetsFill ? m.FillColor : m.InkColor)}" +
+                           $" · {PaintFillModeNames.Display(m.PaintFillMode)}" +
+                           $" · {m.RepresentationMode}",
+                    TextColor = Color.FromArgb("#CCCCCC"),
+                    FontSize = 12,
+                    VerticalOptions = LayoutOptions.Center,
+                });
+                break;
+            case PaintFillModeKind.Gradient:
+            {
+                var endLabel = new Label
+                {
+                    Text = "End", TextColor = Color.FromArgb("#C9C9CC"),
+                    FontSize = 11, VerticalOptions = LayoutOptions.Center,
+                };
+                _traySettingsRow.Add(endLabel);
+                foreach (var (name, hex) in TrayPresetColors)
+                {
+                    var captured = hex;
+                    var swatch = TraySwatch($"GradEndSwatch{name}",
+                        FmkrFile.ToSk(Color.FromArgb(hex)), 20,
+                        () => m.GradientEndColor = Color.FromArgb(captured));
+                    if (FmkrFile.ToSk(Color.FromArgb(hex)) == FmkrFile.ToSk(m.GradientEndColor))
+                        swatch.Stroke = Colors.White;
+                    _traySettingsRow.Add(swatch);
+                }
+                _traySettingsRow.Add(TrayStepper("GradientAngle", "Angle",
+                    () => $"{m.GradientAngle:0}°",
+                    d => m.GradientAngle += d, 5));
+                break;
+            }
+            case PaintFillModeKind.Noise:
+                _traySettingsRow.Add(TrayStepper("NoiseAmount", "Amount",
+                    () => $"{m.NoiseAmount * 100:0}%",
+                    d => m.NoiseAmount += d / 100.0, 5));
+                break;
+            case PaintFillModeKind.Hatching:
+                _traySettingsRow.Add(TrayStepper("HatchingSpacing", "Spacing",
+                    () => $"{m.HatchingSpacing:0.#}",
+                    d => m.HatchingSpacing += d, 0.5));
+                _traySettingsRow.Add(TrayStepper("HatchingRotation", "Rotation",
+                    () => $"{m.HatchingRotation:0}°",
+                    d => m.HatchingRotation += d, 5));
+                _traySettingsRow.Add(TrayStepper("HatchingLineWidth", "Line",
+                    () => $"{m.HatchingLineWidth:0.##}",
+                    d => m.HatchingLineWidth += d, 0.25));
+                break;
+            case PaintFillModeKind.Pattern:
+                _traySettingsRow.Add(TrayStrip("PatternKind", "PatternSeg",
+                    new[] { "Dots", "Grid", "Cross" },
+                    i => m.PatternKind = i switch
+                    {
+                        1 => "grid",
+                        2 => "cross",
+                        _ => "dots",
+                    }, fontSize: 10));
+                PaintTrayStrip("PatternKind", m.PatternKind switch
+                {
+                    "grid" => 1,
+                    "cross" => 2,
+                    _ => 0,
+                });
+                _traySettingsRow.Add(TrayStepper("PatternScale", "Scale",
+                    () => $"{m.PatternScale:0}",
+                    d => m.PatternScale += d, 2));
+                break;
+        }
     }
 
     // Layer rows are the document's real layers, topmost first (the
@@ -1034,7 +1402,8 @@ public partial class DocumentPage : ContentPage
         }
         else if (stroke.Control && identity == "S")
         {
-            _ = SaveDocumentAsync();
+            if (stroke.Shift) _ = SaveDocumentAsAsync();
+            else _ = SaveDocumentAsync();
         }
         else if (stroke.Control && identity == "O")
         {
@@ -1398,6 +1767,24 @@ public partial class DocumentPage : ContentPage
         _selPoint = -1;
         if (_mode is EditMode.Idle)
             _mode = EditMode.Selected;
+        // The tray reflects the selection's ink (FM updates its
+        // controls from the first selected drawable): load the
+        // primary stroke's ink into the current settings, guarded
+        // so the load is not mistaken for a user edit.
+        SyncInkFromSelection();
+    }
+
+    private void SyncInkFromSelection()
+    {
+        if (_selection.Count == 0 || _mode != EditMode.Selected)
+            return;
+        var first = SelectionInOrder()[0];
+        var stroke = StrokeAt(first.Layer, first.Stroke);
+        if (stroke is null) return;
+        _syncingInk = true;
+        try { MarkerSettings.Current.ApplyInk(stroke.Ink.Clone()); }
+        finally { _syncingInk = false; }
+        RefreshTray();
     }
 
     // The selected strokes in document order (layer, then stroke
@@ -3432,10 +3819,9 @@ public partial class DocumentPage : ContentPage
         var ds = DrawingSettings.Current;
         var stroke = new DocStroke
         {
-            InkColor = FmkrFile.ToSk(ms.InkColor),
+            Ink = ms.SnapshotInk(),
             Tip = ms.BrushTip,
             Closed = true,
-            RepresentationMode = ms.RepresentationMode,
             ShapeKeyName = slotShape,
             ShapeTool = kind switch
             {
@@ -3685,10 +4071,9 @@ public partial class DocumentPage : ContentPage
         var ms = MarkerSettings.Current;
         var stroke = new DocStroke
         {
-            InkColor = FmkrFile.ToSk(ms.InkColor),
+            Ink = ms.SnapshotInk(),
             Tip = ms.BrushTip,
             Closed = closed,
-            RepresentationMode = ms.RepresentationMode,
         };
         stroke.Points.AddRange(_livePoints);
         _livePoints.Clear();
@@ -3767,7 +4152,45 @@ public partial class DocumentPage : ContentPage
 
     // ---------- .fmkr save / open ----------
 
-    private async Task SaveDocumentAsync()
+    // Save-path memory (pass 13 addition, at the user's direction):
+    // on the Mac, NSDocument gave FM a remembered file URL for free —
+    // Save wrote straight back to it and only a never-saved document
+    // prompted. MAUI supplies no equivalent, so the shell supplies it
+    // deliberately here: the path is set by Save-As and by Open, the
+    // window title carries the file name once the document is named,
+    // Ctrl+S / the Save chip write directly to the remembered path
+    // (through the same atomic FmkrFile.Save), and Save-As
+    // (Ctrl+Shift+S / the Save As chip) is the explicit rename route.
+    private void SetCurrentFilePath(string? path)
+    {
+        _currentFilePath = path;
+        var title = path is null
+            ? "Untitled — Floating Marker"
+            : $"{Path.GetFileName(path)} — Floating Marker";
+        Title = title;
+        if (Window is not null)
+            Window.Title = title;
+    }
+
+    private Task SaveDocumentAsync()
+    {
+        if (_currentFilePath is null)
+            return SaveDocumentAsAsync();
+        try
+        {
+            FmkrFile.Save(_document, _currentFilePath,
+                DrawingSettings.Current.DocumentBackground);
+            _lastSetting = $"Saved {Path.GetFileName(_currentFilePath)}";
+        }
+        catch (Exception ex)
+        {
+            _lastSetting = $"Save failed: {ex.GetType().Name}";
+        }
+        UpdateStatus();
+        return Task.CompletedTask;
+    }
+
+    private async Task SaveDocumentAsAsync()
     {
         try
         {
@@ -3796,7 +4219,7 @@ public partial class DocumentPage : ContentPage
             {
                 FmkrFile.Save(_document, file.Path,
                     DrawingSettings.Current.DocumentBackground);
-                _currentFilePath = file.Path;
+                SetCurrentFilePath(file.Path);
                 _lastSetting = $"Saved {file.Name}";
             }
             else
@@ -3849,7 +4272,7 @@ public partial class DocumentPage : ContentPage
             _arcStage = ArcStage.None;
             _arcOwnPoints = 0;
             ResetEditState();
-            _currentFilePath = path;
+            SetCurrentFilePath(path);
             _document.ReplaceAll(loaded.Layers, loaded.ActiveLayerIndex);
             _lastSetting = $"Opened {Path.GetFileName(path)}";
         }
@@ -3926,6 +4349,17 @@ public partial class DocumentPage : ContentPage
             nameof(MarkerSettings.ShowCrosshair) =>
                 m.ShowCrosshair ? "on" : "off",
             nameof(MarkerSettings.RepresentationMode) => m.RepresentationMode,
+            nameof(MarkerSettings.FillColor) => InkColorDisplayName(m.FillColor),
+            nameof(MarkerSettings.PaintFillMode) => PaintFillModeNames.Display(m.PaintFillMode),
+            nameof(MarkerSettings.GradientEndColor) => InkColorDisplayName(m.GradientEndColor),
+            nameof(MarkerSettings.GradientAngle) => $"{m.GradientAngle:0}°",
+            nameof(MarkerSettings.NoiseAmount) => $"{m.NoiseAmount * 100:0}%",
+            nameof(MarkerSettings.HatchingSpacing) => $"{m.HatchingSpacing:0.#} pt",
+            nameof(MarkerSettings.HatchingRotation) => $"{m.HatchingRotation:0}°",
+            nameof(MarkerSettings.HatchingLineWidth) => $"{m.HatchingLineWidth:0.##} pt",
+            nameof(MarkerSettings.PatternKind) => m.PatternKind,
+            nameof(MarkerSettings.PatternScale) => $"{m.PatternScale:0} pt",
+            nameof(MarkerSettings.PaletteMode) => m.PaletteMode.ToString(),
             nameof(MarkerSettings.PushPaletteToSelected) => "palette → selected",
             nameof(MarkerSettings.PullSelectedToPalette) => "selected → palette",
             _ => "changed",
@@ -3948,8 +4382,122 @@ public partial class DocumentPage : ContentPage
                 RegenerateTipCursor();
                 InvalidateCanvas();
             }
+            // Ink Tray (pass 13): an ink facet changed — FM's rule
+            // applies it to the selection when one exists, and the
+            // tray + canvas follow.
+            if (IsInkFacet(e.PropertyName))
+            {
+                ApplyInkFacetToSelection(e.PropertyName!);
+                RefreshTray();
+                InvalidateCanvas();
+            }
+            if (e.PropertyName == nameof(MarkerSettings.PaletteMode))
+                RefreshTray();
+            if (e.PropertyName == nameof(MarkerSettings.PushPaletteToSelected))
+                PushInkToSelection();
+            if (e.PropertyName == nameof(MarkerSettings.PullSelectedToPalette))
+                PullInkFromSelection();
             UpdateStatus();
         });
+    }
+
+    // The MarkerSettings properties that are facets of a stroke's
+    // ink (pass 13). Brush size/shape/azimuth are NOT ink facets:
+    // FM's selection application is about the ink record.
+    private static bool IsInkFacet(string? name) => name is
+        nameof(MarkerSettings.InkColor)
+        or nameof(MarkerSettings.FillColor)
+        or nameof(MarkerSettings.RepresentationMode)
+        or nameof(MarkerSettings.PaintFillMode)
+        or nameof(MarkerSettings.GradientEndColor)
+        or nameof(MarkerSettings.GradientAngle)
+        or nameof(MarkerSettings.NoiseAmount)
+        or nameof(MarkerSettings.HatchingSpacing)
+        or nameof(MarkerSettings.HatchingRotation)
+        or nameof(MarkerSettings.HatchingLineWidth)
+        or nameof(MarkerSettings.PatternKind)
+        or nameof(MarkerSettings.PatternScale);
+
+    // FM's selection-aware ink application: each tray/manager
+    // setter, with a selection, rewrites that facet on every
+    // selected drawable and redisplays; without a selection the
+    // facet lives only in the current ink (and so on the next
+    // stroke). One undo step per facet change.
+    private void ApplyInkFacetToSelection(string facet)
+    {
+        if (_syncingInk || _selection.Count == 0 || _mode != EditMode.Selected)
+            return;
+        var m = MarkerSettings.Current;
+        _document.PushUndoSnapshot();
+        foreach (var (layer, strokeIndex) in _selection)
+        {
+            var stroke = StrokeAt(layer, strokeIndex);
+            if (stroke is null) continue;
+            var ink = stroke.Ink;
+            switch (facet)
+            {
+                case nameof(MarkerSettings.InkColor):
+                    ink.StrokeColor = FmkrFile.ToSk(m.InkColor); break;
+                case nameof(MarkerSettings.FillColor):
+                    ink.FillColor = FmkrFile.ToSk(m.FillColor); break;
+                case nameof(MarkerSettings.RepresentationMode):
+                    ink.RepresentationMode = m.RepresentationMode; break;
+                case nameof(MarkerSettings.PaintFillMode):
+                    ink.PaintFillMode = m.PaintFillMode; break;
+                case nameof(MarkerSettings.GradientEndColor):
+                    ink.GradientEndColor = FmkrFile.ToSk(m.GradientEndColor); break;
+                case nameof(MarkerSettings.GradientAngle):
+                    ink.GradientAngle = m.GradientAngle; break;
+                case nameof(MarkerSettings.NoiseAmount):
+                    ink.NoiseAmount = m.NoiseAmount; break;
+                case nameof(MarkerSettings.HatchingSpacing):
+                    ink.HatchingSpacing = m.HatchingSpacing; break;
+                case nameof(MarkerSettings.HatchingRotation):
+                    ink.HatchingRotation = m.HatchingRotation; break;
+                case nameof(MarkerSettings.HatchingLineWidth):
+                    ink.HatchingLineWidth = m.HatchingLineWidth; break;
+                case nameof(MarkerSettings.PatternKind):
+                    ink.PatternKind = m.PatternKind; break;
+                case nameof(MarkerSettings.PatternScale):
+                    ink.PatternScale = m.PatternScale; break;
+            }
+        }
+        _document.NotifyChanged();
+    }
+
+    // Push (⌃O): the current ink, whole, onto the selection.
+    // Pull (⌃P): the first selected stroke's ink becomes the
+    // current ink. Both were status-only stubs before pass 13;
+    // FM's actions are notifications in its manager, applied by
+    // the document side — here.
+    private void PushInkToSelection()
+    {
+        if (_selection.Count == 0 || _mode != EditMode.Selected)
+            return;
+        _document.PushUndoSnapshot();
+        var snapshot = MarkerSettings.Current.SnapshotInk();
+        foreach (var (layer, strokeIndex) in _selection)
+        {
+            var stroke = StrokeAt(layer, strokeIndex);
+            if (stroke is not null)
+                stroke.Ink = snapshot.Clone();
+        }
+        _document.NotifyChanged();
+        InvalidateCanvas();
+    }
+
+    private void PullInkFromSelection()
+    {
+        if (_selection.Count == 0)
+            return;
+        var first = SelectionInOrder()[0];
+        var stroke = StrokeAt(first.Layer, first.Stroke);
+        if (stroke is null) return;
+        _syncingInk = true;
+        try { MarkerSettings.Current.ApplyInk(stroke.Ink.Clone()); }
+        finally { _syncingInk = false; }
+        RefreshTray();
+        InvalidateCanvas();
     }
 
     private static string InkColorDisplayName(Color color)
@@ -4408,9 +4956,8 @@ public partial class DocumentPage : ContentPage
         var ms = MarkerSettings.Current;
         var stroke = new DocStroke
         {
-            InkColor = FmkrFile.ToSk(ms.InkColor),
+            Ink = ms.SnapshotInk(),
             Tip = ms.BrushTip,
-            RepresentationMode = ms.RepresentationMode,
         };
         stroke.Points.AddRange(_livePoints.Select(p => p.Clone()));
         if (_arcStage == ArcStage.None && _livePoints.Count > 0)
@@ -4455,12 +5002,20 @@ public partial class DocumentPage : ContentPage
         return stroke;
     }
 
-    // Render one stroke: the tip-swept outline filled with the ink
-    // colour for shape tips; a stroked spine for the uniform-path tip
-    // (FM renders that tip as a plain bezier path, not a shape). If a
-    // stroke's semantic record cannot be resolved (e.g. an unpaired
-    // arc in a file from elsewhere), fall back to a plain polyline
-    // through its points so the picture still shows.
+    // Render one stroke (pass 13: by its ink's representation
+    // mode). Shape tips: the tip-swept outline is the stroke body;
+    // the fill region is the outline for an open stroke, and for a
+    // closed stroke the union of the outline with the closed spine
+    // region (the shape's interior) — the fill is drawn inside it,
+    // per the paint-fill mode, and the body over it when the mode
+    // includes the stroke. FM's display order is the same: fill
+    // first (standardPaintFillDisplay), then the stroke. The
+    // uniform-path tip renders as a stroked spine; its fill, when
+    // the mode includes one, fills the spine path closed (FM fills
+    // the bezier path, which closes it implicitly). If a stroke's
+    // semantic record cannot be resolved (e.g. an unpaired arc in
+    // a file from elsewhere), fall back to a plain polyline through
+    // its points so the picture still shows.
     private void DrawStroke(SKCanvas canvas, DocStroke stroke, bool live)
     {
         var ink = stroke.InkColor;
@@ -4471,21 +5026,33 @@ public partial class DocumentPage : ContentPage
             if (stroke.Tip == BrushTipKind.UniformPath)
             {
                 var spine = stroke.SpineSamples();
-                using var paint = new SKPaint
-                {
-                    Color = ink, IsStroke = true, IsAntialias = true,
-                    StrokeWidth = (float)Math.Max(1, stroke.Points[0].BrushWidth),
-                    StrokeCap = SKStrokeCap.Round,
-                };
-                using var path = new SKPath();
                 if (spine.Count > 0)
                 {
-                    path.MoveTo((float)spine[0].X, (float)spine[0].Y);
-                    foreach (var p in spine.Skip(1))
-                        path.LineTo((float)p.X, (float)p.Y);
-                    if (stroke.Closed)
-                        path.Close();
-                    canvas.DrawPath(path, paint);
+                    if (RepresentationModeNames.IncludesFill(stroke.RepresentationMode))
+                    {
+                        using var region = new SKPath();
+                        region.MoveTo((float)spine[0].X, (float)spine[0].Y);
+                        foreach (var p in spine.Skip(1))
+                            region.LineTo((float)p.X, (float)p.Y);
+                        region.Close();
+                        DrawStrokeFill(canvas, stroke, region, live);
+                    }
+                    if (RepresentationModeNames.IncludesStroke(stroke.RepresentationMode))
+                    {
+                        using var paint = new SKPaint
+                        {
+                            Color = ink, IsStroke = true, IsAntialias = true,
+                            StrokeWidth = (float)Math.Max(1, stroke.Points[0].BrushWidth),
+                            StrokeCap = SKStrokeCap.Round,
+                        };
+                        using var path = new SKPath();
+                        path.MoveTo((float)spine[0].X, (float)spine[0].Y);
+                        foreach (var p in spine.Skip(1))
+                            path.LineTo((float)p.X, (float)p.Y);
+                        if (stroke.Closed)
+                            path.Close();
+                        canvas.DrawPath(path, paint);
+                    }
                 }
             }
             else
@@ -4493,14 +5060,23 @@ public partial class DocumentPage : ContentPage
                 var outline = stroke.OutlinePath();
                 if (!outline.IsEmpty)
                 {
-                    using var fill = new SKPaint { Color = ink, IsAntialias = true };
-                    canvas.DrawPath(outline, fill);
-                    using var edge = new SKPaint
+                    if (RepresentationModeNames.IncludesFill(stroke.RepresentationMode))
                     {
-                        Color = ink.WithAlpha(255), IsStroke = true, IsAntialias = true,
-                        StrokeWidth = 1f / (float)_magnification,
-                    };
-                    canvas.DrawPath(outline, edge);
+                        using var region = FillRegionPath(stroke, outline);
+                        if (!region.IsEmpty)
+                            DrawStrokeFill(canvas, stroke, region, live);
+                    }
+                    if (RepresentationModeNames.IncludesStroke(stroke.RepresentationMode))
+                    {
+                        using var fill = new SKPaint { Color = ink, IsAntialias = true };
+                        canvas.DrawPath(outline, fill);
+                        using var edge = new SKPaint
+                        {
+                            Color = ink.WithAlpha(255), IsStroke = true, IsAntialias = true,
+                            StrokeWidth = 1f / (float)_magnification,
+                        };
+                        canvas.DrawPath(outline, edge);
+                    }
                 }
             }
         }
@@ -4550,6 +5126,181 @@ public partial class DocumentPage : ContentPage
                 canvas.DrawCircle((float)p.X, (float)p.Y, 3.5f, dotFill);
                 canvas.DrawCircle((float)p.X, (float)p.Y, 3.5f, dotEdge);
             }
+        }
+    }
+
+    // The region a stroke's fill paints into. Open stroke: its
+    // swept outline (the only closed region it has — FM fills the
+    // drawable's path the same way). Closed stroke: the union of
+    // the outline with the closed spine region, so the fill meets
+    // the body with no paper hairline between them.
+    private SKPath FillRegionPath(DocStroke stroke, SKPath outline)
+    {
+        if (!stroke.Closed)
+            return new SKPath(outline);
+        var spine = stroke.SpineSamples();
+        if (spine.Count < 3)
+            return new SKPath(outline);
+        using var spinePath = new SKPath();
+        spinePath.MoveTo((float)spine[0].X, (float)spine[0].Y);
+        foreach (var p in spine.Skip(1))
+            spinePath.LineTo((float)p.X, (float)p.Y);
+        spinePath.Close();
+        var region = new SKPath();
+        if (spinePath.Op(outline, SKPathOp.Union, region))
+            return region;
+        region.Dispose();
+        return new SKPath(outline);
+    }
+
+    // Paint one stroke's fill into the region, per its ink's
+    // paint-fill mode. The base colour is FM's rule: the main
+    // colour fills in fill-only and stroke+fill; the second colour
+    // fills in separate-fill mode. FM's non-solid display is
+    // unfinished on the Mac (gradient hardcoded black-to-white at
+    // 90 degrees, noise commented out, pattern/hatching empty);
+    // the renderings here are the port's completion, drawn over a
+    // wash of the base colour (gradient excepted — it is opaque),
+    // all clipped to the region. Geometry comes from
+    // FillGeometry in document coordinates.
+    private void DrawStrokeFill(SKCanvas canvas, DocStroke stroke, SKPath region, bool live)
+    {
+        var ink = stroke.Ink;
+        var baseColor = ink.RepresentationMode == RepresentationModeNames.SeparateFill
+            ? ink.FillColor
+            : ink.StrokeColor;
+        if (live)
+            baseColor = baseColor.WithAlpha(190);
+        var bounds = region.Bounds;
+        switch (ink.PaintFillMode)
+        {
+            case PaintFillModeKind.Gradient:
+            {
+                var theta = ink.GradientAngle * Math.PI / 180.0;
+                // FM's angle convention (NSGradient): 0 = left to
+                // right, 90 = bottom to top. In y-down document
+                // space the direction of travel is (cos, -sin).
+                var dir = new Vec2(Math.Cos(theta), -Math.Sin(theta));
+                var cx = (bounds.Left + bounds.Right) / 2.0;
+                var cy = (bounds.Top + bounds.Bottom) / 2.0;
+                var half = (Math.Abs(bounds.Width * dir.X) +
+                            Math.Abs(bounds.Height * dir.Y)) / 2.0;
+                if (half < 0.5) half = 0.5;
+                var end = ink.GradientEndColor;
+                if (live) end = end.WithAlpha(190);
+                using var shader = SKShader.CreateLinearGradient(
+                    new SKPoint((float)(cx - dir.X * half), (float)(cy - dir.Y * half)),
+                    new SKPoint((float)(cx + dir.X * half), (float)(cy + dir.Y * half)),
+                    new[] { baseColor, end }, null, SKShaderTileMode.Clamp);
+                using var paint = new SKPaint { Shader = shader, IsAntialias = true };
+                canvas.DrawPath(region, paint);
+                break;
+            }
+            case PaintFillModeKind.Noise:
+            {
+                using (var wash = new SKPaint { Color = baseColor, IsAntialias = true })
+                    canvas.DrawPath(region, wash);
+                var save = canvas.Save();
+                canvas.ClipPath(region);
+                var speckles = FillGeometry.NoiseSpeckles(bounds,
+                    ink.NoiseAmount, FillGeometry.StrokeSeed(stroke.SpineSamples()));
+                foreach (var (rect, shade) in speckles)
+                {
+                    var color = shade < 0.5
+                        ? AlternatePalettes.Blend(baseColor, (0.5 - shade) * 1.1, SKColors.Black)
+                        : AlternatePalettes.Blend(baseColor, (shade - 0.5) * 1.1, SKColors.White);
+                    if (live) color = color.WithAlpha(190);
+                    using var paint = new SKPaint { Color = color, IsAntialias = false };
+                    canvas.DrawRect(rect, paint);
+                }
+                canvas.RestoreToCount(save);
+                break;
+            }
+            case PaintFillModeKind.Hatching:
+            {
+                using (var wash = new SKPaint
+                       { Color = baseColor.WithAlpha(46), IsAntialias = true })
+                    canvas.DrawPath(region, wash);
+                var save = canvas.Save();
+                canvas.ClipPath(region);
+                using var paint = new SKPaint
+                {
+                    Color = baseColor, IsStroke = true, IsAntialias = true,
+                    StrokeWidth = (float)ink.HatchingLineWidth,
+                };
+                using var lines = new SKPath();
+                foreach (var (a, b) in FillGeometry.HatchLines(
+                             bounds, ink.HatchingSpacing, ink.HatchingRotation))
+                {
+                    lines.MoveTo((float)a.X, (float)a.Y);
+                    lines.LineTo((float)b.X, (float)b.Y);
+                }
+                canvas.DrawPath(lines, paint);
+                canvas.RestoreToCount(save);
+                break;
+            }
+            case PaintFillModeKind.Pattern:
+            {
+                using (var wash = new SKPaint
+                       { Color = baseColor.WithAlpha(46), IsAntialias = true })
+                    canvas.DrawPath(region, wash);
+                var save = canvas.Save();
+                canvas.ClipPath(region);
+                var scale = ink.PatternScale;
+                if (ink.PatternKind == "grid")
+                {
+                    using var paint = new SKPaint
+                    {
+                        Color = baseColor, IsStroke = true, IsAntialias = true,
+                        StrokeWidth = 1f,
+                    };
+                    using var lines = new SKPath();
+                    foreach (var (a, b) in FillGeometry.HatchLines(bounds, scale, 0))
+                    {
+                        lines.MoveTo((float)a.X, (float)a.Y);
+                        lines.LineTo((float)b.X, (float)b.Y);
+                    }
+                    foreach (var (a, b) in FillGeometry.HatchLines(bounds, scale, 90))
+                    {
+                        lines.MoveTo((float)a.X, (float)a.Y);
+                        lines.LineTo((float)b.X, (float)b.Y);
+                    }
+                    canvas.DrawPath(lines, paint);
+                }
+                else
+                {
+                    using var paint = new SKPaint { Color = baseColor, IsAntialias = true };
+                    foreach (var centre in FillGeometry.PatternCentres(bounds, scale))
+                    {
+                        if (ink.PatternKind == "cross")
+                        {
+                            var arm = (float)(scale * 0.3);
+                            using var plus = new SKPath();
+                            plus.MoveTo((float)centre.X - arm, (float)centre.Y);
+                            plus.LineTo((float)centre.X + arm, (float)centre.Y);
+                            plus.MoveTo((float)centre.X, (float)centre.Y - arm);
+                            plus.LineTo((float)centre.X, (float)centre.Y + arm);
+                            using var strokePaint = new SKPaint
+                            {
+                                Color = baseColor, IsStroke = true, IsAntialias = true,
+                                StrokeWidth = (float)Math.Max(1, scale * 0.08),
+                            };
+                            canvas.DrawPath(plus, strokePaint);
+                        }
+                        else // dots
+                        {
+                            canvas.DrawCircle((float)centre.X, (float)centre.Y,
+                                (float)(scale * 0.18), paint);
+                        }
+                    }
+                }
+                canvas.RestoreToCount(save);
+                break;
+            }
+            default: // Solid
+                using (var paint = new SKPaint { Color = baseColor, IsAntialias = true })
+                    canvas.DrawPath(region, paint);
+                break;
         }
     }
 

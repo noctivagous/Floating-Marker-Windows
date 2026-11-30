@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using SkiaSharp;
 using FloatingMarkerWindows.Engine;
 
@@ -94,11 +95,34 @@ public sealed class DocPoint
 public sealed class DocStroke
 {
     public List<DocPoint> Points { get; } = new();
-    public SKColor InkColor { get; set; } = SKColors.Black;
+
+    // The stroke's ink (pass 13): FM's FMInk record — stroke
+    // colour, fill colour, representation mode, paint-fill mode
+    // and its per-mode parameters. InkColor and RepresentationMode
+    // remain as forwarding properties: they are the two facets
+    // every earlier pass reads and writes.
+    public DocInk Ink { get; set; } = new();
+    public SKColor InkColor
+    {
+        get => Ink.StrokeColor;
+        set => Ink.StrokeColor = value;
+    }
+    // FM's RepresentationMode names, as shown in Marker Settings.
+    public string RepresentationMode
+    {
+        get => Ink.RepresentationMode;
+        set => Ink.RepresentationMode = value;
+    }
+
     public BrushTipKind Tip { get; set; } = BrushTipKind.Rectangle;
     public bool Closed { get; set; }
-    // FM's RepresentationMode names, as shown in Marker Settings.
-    public string RepresentationMode { get; set; } = "stroke only";
+
+    // fmkr:FMStroke child elements the reader does not consume
+    // (FM's own fmkr:ShadingShapesArray, future records): carried
+    // through load/save verbatim, per the standing .fmkr rule
+    // (spec section 2a: preserve unknown fmkr: elements where
+    // practical).
+    public List<XElement> PreservedElements { get; } = new();
 
     // Shape-key record (batch 2): when a shape tool (U / Y / J)
     // deposited this stroke, the slot's shape name and the
@@ -129,15 +153,15 @@ public sealed class DocStroke
     {
         var clone = new DocStroke
         {
-            InkColor = InkColor,
+            Ink = Ink.Clone(),
             Tip = Tip,
             Closed = Closed,
-            RepresentationMode = RepresentationMode,
             ShapeKeyName = ShapeKeyName,
             ShapeTool = ShapeTool,
         };
         clone.Points.AddRange(Points.Select(p => p.Clone()));
         clone.ShapeModePoints.AddRange(ShapeModePoints);
+        clone.PreservedElements.AddRange(PreservedElements.Select(e => new XElement(e)));
         return clone;
     }
 
@@ -320,7 +344,7 @@ public sealed class DocStroke
     }
 
     public SKPath OutlinePath() =>
-        _outlineCache ??= TipSweep.BuildOutline(BrushSamples());
+        _outlineCache ??= TipSweep.BuildOutline(BrushSamples(), Closed);
 }
 
 public sealed class DocLayer

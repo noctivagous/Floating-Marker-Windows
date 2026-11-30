@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using FloatingMarkerWindows.Engine;
 
 namespace FloatingMarkerWindows;
 
@@ -254,4 +255,146 @@ public sealed class MarkerSettings : INotifyPropertyChanged
     // as notifications so the document window can report them.
     public void PushPaletteToSelected() => Raise(nameof(PushPaletteToSelected));
     public void PullSelectedToPalette() => Raise(nameof(PullSelectedToPalette));
+
+    // ---- Ink Tray (pass 13): fill colour + paint-fill mode ----
+    // FM's FMInk beyond the main colour: secondColor (the separate
+    // fill), paintFillMode and its per-mode parameters. These are
+    // the CURRENT ink's facets, edited in the Ink Tray drawer; the
+    // document page applies them selection-aware (FM's rule: with a
+    // selection they rewrite the selected drawables' ink; without
+    // one they set the current/next stroke's ink) and snapshots
+    // them onto each stroke at deposit.
+    private Color _fillColor = Color.FromArgb("#246BFD"); // tray blue
+
+    public Color FillColor
+    {
+        get => _fillColor;
+        set => Set(ref _fillColor, value);
+    }
+
+    private PaintFillModeKind _paintFillMode = PaintFillModeKind.Solid;
+
+    public PaintFillModeKind PaintFillMode
+    {
+        get => _paintFillMode;
+        set => Set(ref _paintFillMode, value);
+    }
+
+    private Color _gradientEndColor = Colors.White;
+
+    public Color GradientEndColor
+    {
+        get => _gradientEndColor;
+        set => Set(ref _gradientEndColor, value);
+    }
+
+    private double _gradientAngle = 90;   // FM's gradient angle
+
+    public double GradientAngle
+    {
+        get => _gradientAngle;
+        set => Set(ref _gradientAngle, ((value % 360) + 360) % 360);
+    }
+
+    private double _noiseAmount = 0.5;
+
+    public double NoiseAmount
+    {
+        get => _noiseAmount;
+        // Rounded to 2 dp so stepped values serialise cleanly
+        // (0.7, not 0.7000000000000002).
+        set => Set(ref _noiseAmount, Math.Round(Math.Clamp(value, 0, 1), 2));
+    }
+
+    // FM's shading-dictionary defaults (hatchingSpacing 4.0,
+    // hatchingRotation 45, hatchingLineWidth 1.0).
+    private double _hatchingSpacing = 4.0;
+    private double _hatchingRotation = 45.0;
+    private double _hatchingLineWidth = 1.0;
+
+    public double HatchingSpacing
+    {
+        get => _hatchingSpacing;
+        set => Set(ref _hatchingSpacing, Math.Clamp(value, 0.5, 100));
+    }
+
+    public double HatchingRotation
+    {
+        get => _hatchingRotation;
+        set => Set(ref _hatchingRotation, ((value % 360) + 360) % 360);
+    }
+
+    public double HatchingLineWidth
+    {
+        get => _hatchingLineWidth;
+        set => Set(ref _hatchingLineWidth, Math.Clamp(value, 0.25, 20));
+    }
+
+    private string _patternKind = "dots";
+    private double _patternScale = 12.0;
+
+    public string PatternKind
+    {
+        get => _patternKind;
+        set => Set(ref _patternKind, value);
+    }
+
+    public double PatternScale
+    {
+        get => _patternScale;
+        set => Set(ref _patternScale, Math.Clamp(value, 2, 100));
+    }
+
+    // The tray palette's mode (FM: NCTWidthPaletteMode, gated by
+    // usesAlternatePalettes in Drawing Settings' Palette Keys
+    // Extra — "color arrays"). Widths is the plain colour row; the
+    // others compute eleven swatches from the current (or
+    // selected) colour.
+    private PaletteModeKind _paletteMode = PaletteModeKind.Widths;
+
+    public PaletteModeKind PaletteMode
+    {
+        get => _paletteMode;
+        set => Set(ref _paletteMode, value);
+    }
+
+    // The current ink as a stroke record (deposit + push).
+    public DocInk SnapshotInk() => new()
+    {
+        StrokeColor = FmkrFile.ToSk(InkColor),
+        FillColor = FmkrFile.ToSk(FillColor),
+        RepresentationMode = RepresentationMode,
+        PaintFillMode = PaintFillMode,
+        GradientEndColor = FmkrFile.ToSk(GradientEndColor),
+        GradientAngle = GradientAngle,
+        NoiseAmount = NoiseAmount,
+        HatchingSpacing = HatchingSpacing,
+        HatchingRotation = HatchingRotation,
+        HatchingLineWidth = HatchingLineWidth,
+        PatternKind = PatternKind,
+        PatternScale = PatternScale,
+    };
+
+    // Load a stroke's ink into the current settings (pull, and the
+    // tray's reflection of the selection). Each setter raises its
+    // own change; callers that must not re-apply (the document
+    // page's selection sync) guard on their side.
+    public void ApplyInk(DocInk ink)
+    {
+        InkColor = ToColor(ink.StrokeColor);
+        FillColor = ToColor(ink.FillColor);
+        RepresentationMode = ink.RepresentationMode;
+        PaintFillMode = ink.PaintFillMode;
+        GradientEndColor = ToColor(ink.GradientEndColor);
+        GradientAngle = ink.GradientAngle;
+        NoiseAmount = ink.NoiseAmount;
+        HatchingSpacing = ink.HatchingSpacing;
+        HatchingRotation = ink.HatchingRotation;
+        HatchingLineWidth = ink.HatchingLineWidth;
+        PatternKind = ink.PatternKind;
+        PatternScale = ink.PatternScale;
+    }
+
+    private static Color ToColor(SkiaSharp.SKColor c) => new(
+        c.Red / 255f, c.Green / 255f, c.Blue / 255f, c.Alpha / 255f);
 }

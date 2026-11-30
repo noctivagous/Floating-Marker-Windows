@@ -21,11 +21,15 @@ namespace FloatingMarkerWindows;
 //               fill/stroke per representation mode,
 //               fmkr:DrawableType="FMStroke")
 //           fmkr:FMStroke
+//             fmkr:FMInk (brushTip, mainColor, representationMode,
+//               paintFillMode, secondColor)          (pass 13)
+//               fmkr:FMFillSettings (per-mode params) (pass 13)
 //             fmkr:FMStrokePoint (type, location="x,y",
 //               azimuth=<radians>, brushSize="w,h")
 //               [fmkr:FMSPRoundedCornerInfo]
 //               [fmkr:FMSPBowedInfo]
 //             [fmkr:FMSPShapeKeyInfo] (batch 2: shape-tool record)
+//             [unknown fmkr: children, preserved verbatim]
 //
 // Numbers are invariant-culture (the byte-level format is the
 // contract; the writing machinery is .NET's, per the port's standing
@@ -119,9 +123,13 @@ public static class FmkrFile
                 path.Add(new XAttribute("stroke", "none"));
                 break;
             case "fill & stroke":
-            case "stroke + separate fill":
                 path.Add(new XAttribute("stroke", rgb));
                 path.Add(new XAttribute("fill", rgb));
+                break;
+            case "stroke + separate fill":
+                // FM: the fill is the second colour.
+                path.Add(new XAttribute("stroke", rgb));
+                path.Add(new XAttribute("fill", Rgb(stroke.Ink.FillColor)));
                 break;
             default: // "stroke only"
                 path.Add(new XAttribute("stroke", rgb));
@@ -132,6 +140,12 @@ public static class FmkrFile
         path.Add(new XAttribute(Fmkr + "DrawableType", "FMStroke"));
 
         var record = new XElement(Fmkr + "FMStroke");
+        // FM's ink record, first child of fmkr:FMStroke (FM adds it
+        // via addAccompanyingFMKRTagsInkShadingShapes before the
+        // points). Pass 13 completes it: FM writes brushTip /
+        // mainColor / representationMode; the port adds
+        // paintFillMode / secondColor / fmkr:FMFillSettings.
+        record.Add(InkXml.BuildFmInkElement(stroke.Ink, TipRaw(stroke.Tip)));
         if (stroke.Tip == BrushTipKind.Uniform)
             record.Add(new XAttribute("closeUniformBezier", stroke.Closed ? "true" : "false"));
         // Closed-ness for every tip (batch 2): the visible path
@@ -152,9 +166,31 @@ public static class FmkrFile
                 shapeInfo.Add(new XAttribute("tool", stroke.ShapeTool));
             record.Add(shapeInfo);
         }
+        // Unknown fmkr: children carried through from load,
+        // re-emitted verbatim after the known records.
+        foreach (var preserved in stroke.PreservedElements)
+            record.Add(new XElement(preserved));
         path.Add(record);
         return path;
     }
+
+    // FMBrushTip raw values (FMStroke.swift).
+    private static string TipRaw(BrushTipKind tip) => tip switch
+    {
+        BrushTipKind.Ellipse => "ellipse",
+        BrushTipKind.Rectangle => "rectangle",
+        BrushTipKind.Uniform => "uniform",
+        BrushTipKind.UniformPath => "uniformPath",
+        _ => "rectangle",
+    };
+
+    private static BrushTipKind TipFromRaw(string? raw) => raw switch
+    {
+        "ellipse" => BrushTipKind.Ellipse,
+        "uniform" => BrushTipKind.Uniform,
+        "uniformPath" => BrushTipKind.UniformPath,
+        _ => BrushTipKind.Rectangle,
+    };
 
     private static XElement BuildPointElement(DocPoint point)
     {
@@ -278,6 +314,25 @@ public static class FmkrFile
             fill is not (null or "none") && strokeAttr is not (null or "none") ? "fill & stroke"
             : fill is not (null or "none") ? "fill only"
             : "stroke only";
+        // The ink record (pass 13): when fmkr:FMInk is present it
+        // is authoritative — main colour, representation mode,
+        // brush tip, and the port's paint-fill completion — exactly
+        // as FM's reader prefers the record over the path
+        // attributes. Unknown fmkr:FMStroke children are preserved
+        // for re-emission.
+        var inkElement = record.Elements()
+            .FirstOrDefault(c => c.Name.LocalName == "FMInk");
+        if (InkXml.ParseFmInkElement(inkElement, out var brushTipRaw) is { } ink)
+        {
+            stroke.Ink = ink;
+            stroke.Tip = TipFromRaw(brushTipRaw ?? "uniform");
+        }
+        foreach (var child in record.Elements())
+        {
+            if (child.Name.LocalName is "FMStrokePoint" or "FMSPShapeKeyInfo" or "FMInk")
+                continue;
+            stroke.PreservedElements.Add(new XElement(child));
+        }
         foreach (var pointElement in record.Elements()
                      .Where(c => c.Name.LocalName == "FMStrokePoint"))
         {

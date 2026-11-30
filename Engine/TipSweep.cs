@@ -137,9 +137,34 @@ public static class TipSweep
     // consecutive tip stamps (plus the end stamps themselves, which
     // the pair hulls already contain). A single sample is a dab: the
     // tip's own outline.
-    public static SKPath BuildOutline(IReadOnlyList<StrokeSample> samples)
+    //
+    // Closed strokes (pass 13 seam fix): the resolved spine is an
+    // open polyline — ResolveCompositePath strips the sample that
+    // duplicates the first point — so without a wrap join the closing
+    // segment carries no stamps and no hull, and the rendered outline
+    // gaps along it (the whole closing edge of a shape-tool
+    // rectangle; one sampling step at a smooth spline's seam). FM's
+    // sweep never had the gap: its spine came from PencilKit's
+    // stroke path, whose point sequence includes the closing
+    // segment. When `closed` is set, the last-to-first pair is
+    // hulled like every other consecutive pair: exact for a straight
+    // closing segment (the hull of the two end tips IS the swept
+    // strip of a convex tip along a straight run), and the final
+    // step of a curved seam, whose samples the spine already
+    // carries densely.
+    public static SKPath BuildOutline(IReadOnlyList<StrokeSample> samples, bool closed = false)
     {
-        var outline = new SKPath { FillType = SKPathFillType.Winding };
+        // EvenOdd, not Winding: the union's contours come back in
+        // the SAME rotational direction (measured on a closed
+        // rectangle's outline: outer signed area -24234, inner
+        // -22574), so under Winding the inner contour of a closed
+        // ring adds winding instead of cancelling it and the
+        // rasteriser fills the ring's hole solid. EvenOdd reads
+        // the nested contours as the region the union actually
+        // represents. (Open bands are single-contour, so the fill
+        // type only started to matter when the seam fix produced
+        // the first truly holed outline.)
+        var outline = new SKPath { FillType = SKPathFillType.EvenOdd };
         if (samples.Count == 0) return outline;
         var segments = new List<SKPath>();
         if (samples.Count == 1)
@@ -148,9 +173,11 @@ public static class TipSweep
         }
         else
         {
-            for (var i = 0; i + 1 < samples.Count; i++)
+            var pairCount = closed ? samples.Count : samples.Count - 1;
+            for (var i = 0; i < pairCount; i++)
             {
-                var both = TipPoints(samples[i]).Concat(TipPoints(samples[i + 1])).ToList();
+                var both = TipPoints(samples[i])
+                    .Concat(TipPoints(samples[(i + 1) % samples.Count])).ToList();
                 var hull = ConvexHull(both);
                 if (hull.Count >= 3)
                     segments.Add(PolygonPath(hull));
@@ -169,7 +196,7 @@ public static class TipSweep
             else
                 outline.AddPath(segment); // fallback: overlap is still drawn filled
         }
-        outline.FillType = SKPathFillType.Winding;
+        outline.FillType = SKPathFillType.EvenOdd;
         return outline;
     }
 

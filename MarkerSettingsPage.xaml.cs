@@ -53,7 +53,10 @@ public partial class MarkerSettingsPage : ContentPage
             if (e.PropertyName is nameof(MarkerSettings.PaletteIndex)
                 or nameof(MarkerSettings.BrushWidth)
                 or nameof(MarkerSettings.StartingWidth)
-                or nameof(MarkerSettings.Coefficient))
+                or nameof(MarkerSettings.Coefficient)
+                // Pass 13: the Ink Tray and selection sync also set
+                // the representation mode from outside this page.
+                or nameof(MarkerSettings.RepresentationMode))
                 Dispatcher.Dispatch(RefreshAll);
         };
     }

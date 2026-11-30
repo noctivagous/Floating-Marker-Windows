@@ -51,23 +51,26 @@
 
             <!-- Interior drawers: overlays inside the document window, not
                  separate windows. -->
+            <!-- The Ink Tray (pass 13): FM's Paint/Fill Mode Tray.
+                 Content is built in code (BuildInkTray): representation
+                 strip, paint-mode strip, the colour row (which becomes
+                 the alternate palette when a palette mode is chosen),
+                 the per-paint-mode settings row, and the palette-mode
+                 strip — one control per line, labels on the line. -->
             <Border x:Name="InkTrayDrawer" AutomationId="InkTrayDrawer"
                     HorizontalOptions="Fill" VerticalOptions="Start"
-                    HeightRequest="104" Margin="8,8,8,0" Padding="10,7"
+                    HeightRequest="182" Margin="8,8,8,0" Padding="10,7"
                     BackgroundColor="#2C2C2E" Stroke="#5A5A5E" StrokeThickness="1"
+                    SemanticProperties.Description="Ink Tray drawer"
                    >
-                <VerticalStackLayout Spacing="6">
-                    <Label Text="Ink Tray" TextColor="White" FontSize="14" FontAttributes="Bold" />
-                    <HorizontalStackLayout x:Name="InkSwatches" Spacing="7" />
-                    <Label x:Name="InkTrayDetail" TextColor="#CCCCCC" FontSize="12"
-                           Text="Black ink · Rectangle marker" />
-                </VerticalStackLayout>
+                <VerticalStackLayout x:Name="InkTrayStack" Spacing="6" />
             </Border>
 
             <Border x:Name="LayersDrawer" AutomationId="LayersDrawer"
                     HorizontalOptions="End" VerticalOptions="Start"
                     WidthRequest="292" HeightRequest="252" Margin="0,8,8,0" Padding="10"
                     BackgroundColor="#2C2C2E" Stroke="#5A5A5E" StrokeThickness="1"
+                    SemanticProperties.Description="Layers drawer"
                    >
                 <VerticalStackLayout Spacing="7">
                     <Label Text="Layers" TextColor="White" FontSize="14" FontAttributes="Bold" />
