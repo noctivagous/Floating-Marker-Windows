@@ -104,6 +104,48 @@ namespace FloatingMarkerWindows;
 // (Enter) activates point display/editing, as the fifth pass built
 // it; leaving point editing hides them again.
 //
+// Seventh pass (2026-11-29, same day): the sixth pass's mouse and
+// cursor claims were HARNESS-proven only and did NOT hold for a
+// physical mouse. The user, with the pass-6 build open, reported
+// the drawing cursor moved only by the arrow keys and the pointer
+// stayed the default arrow. The diagnostic log backs them: in the
+// running instance the bridge subclass recorded exactly two
+// WM_MOUSEMOVEs (both at startup, same position) and no presses
+// across minutes of physical use, while physical key presses
+// logged throughout; the tip cursor's WM_SETCURSOR application
+// fired once, at startup. Physical mouse messages are simply not
+// delivered to the subclassed bridge HWND in usable quantity in
+// this WinUI island (the harness had posted WM_MOUSE* straight to
+// that HWND, and the app's own self-test injected through its own
+// process — neither proves physical delivery). The fix is a
+// polling channel that reads the pointer's global state
+// (GetCursorPos / GetAsyncKeyState / WindowFromPoint) on a 16 ms
+// timer and feeds the same OnCanvasMove/Press/Release pipeline,
+// gated on this app being the foreground process and the pointer
+// being over this window's canvas; the tip cursor is applied by
+// SetCursor on every poll tick while over the canvas, not only
+// via WM_SETCURSOR. The bridge subclass remains as a second
+// channel; a shared press-episode flag keeps the two from
+// double-firing a press. Arrow keys keep working: last-moved
+// input wins, as before.
+// Cursor outcome, measured not assumed: even with SetCursor
+// applied from the WM_SETCURSOR handlers (bridge and top
+// window, after the framework's own handling) and from the poll
+// every 16 ms, the island's framework re-asserts its own
+// (arrow) cursor within ~100 ms of the pointer stopping —
+// GetCursorInfo sampled in-app immediately after SetCursor
+// shows the tip only transiently during pointer movement, and
+// an external GetCursorInfo over the parked canvas reads the
+// arrow handle (0x10003, hotspot 0,0). So in this island the OS
+// cursor cannot be held as the tip by application code. The
+// effective presentation is therefore FM's draw half: the tip
+// outline is drawn at the pointer whenever the tip is not
+// verifiably the current cursor (CanvasTipCursor.LastApply-
+// Matched gates it), so the marker tip the user sees at the
+// mouse is the true tip — shape, size, azimuth, colour — while
+// the arrow also remains. If a future framework version lets
+// SetCursor hold, the outline stands down automatically.
+//
 // Arc by three points (fifth pass): FM's key is 6 ("Arc By Three
 // Points": pressed at three locations — start, through, end;
 // LineWorkInteractionEntity.arcByThreePointsKeyPress). In this port's
@@ -222,16 +264,13 @@ public partial class DocumentPage : ContentPage
     public DocumentPage()
     {
         InitializeComponent();
-        // Mouse steering (sixth pass): the pointer is read off the
+        // Mouse steering: sixth pass read the pointer off the
         // window's DesktopChildSiteBridge HWND by a Win32 subclass
         // (CanvasBridgePointer, installed from AttachNativeKey-
-        // Handlers). The SKCanvasView Touch event, a MAUI
-        // PointerGestureRecognizer, handlers on the canvas view and
-        // routed handlers at the XAML root all failed to deliver
-        // mouse movement on the rig — each tried and verified —
-        // while WindowFromPoint shows the bridge is the window the
-        // pointer is actually over, so its mouse messages are the
-        // reliable channel.
+        // Handlers); seventh pass added the primary channel, a
+        // poll of the pointer's global state (PollPointer), after
+        // the subclass proved to receive no usable physical mouse
+        // input — see the seventh-pass header note.
         BuildTitlebarControls();
         BuildInkTray();
         BuildLayers();
@@ -1679,6 +1718,27 @@ public partial class DocumentPage : ContentPage
 
 #if WINDOWS
     private CanvasBridgePointer? _bridgePointer;
+    private IntPtr _topHwnd;
+
+    // Seventh pass: the pointer poll (see the header note). One
+    // press episode is shared by the poll and bridge channels:
+    // whichever channel sees the button-down first owns the press,
+    // and the release fires once.
+    private Microsoft.Maui.Dispatching.IDispatcherTimer? _pointerPollTimer;
+    private bool _pollPrevButtonDown;
+    private bool _pressEpisode;
+    private bool _pollTipApplied;
+    private bool _pollSteerLogged;
+    // The pointer position at the previous poll tick (bridge-
+    // client px). The poll steers only when the pointer MOVED:
+    // a parked mouse must not override the keyboard cursor on
+    // every tick — last-moved input wins means the mouse wins
+    // when it moves, not forever after. (First poll run without
+    // this check snapped the drawing cursor back to the parked
+    // mouse after every arrow-key step; the harness caught it.)
+    private int _pollLastPx;
+    private int _pollLastPy;
+    private bool _pollHasLast;
 
     // The bridge pointer needs the window's bridge HWND, which may
     // not exist on the first attach attempt; retry on every call
@@ -1692,12 +1752,20 @@ public partial class DocumentPage : ContentPage
             if (Window?.Handler?.PlatformView is Microsoft.UI.Xaml.Window nativeWindow)
             {
                 var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(nativeWindow);
+                _topHwnd = hwnd;
                 _bridgePointer = CanvasBridgePointer.Install(hwnd);
                 if (_bridgePointer is not null)
                 {
                     _bridgePointer.Moved = OnBridgeMoved;
                     _bridgePointer.Pressed = OnBridgePressed;
-                    _bridgePointer.Released = () => OnCanvasRelease();
+                    _bridgePointer.Released = () =>
+                    {
+                        if (_pressEpisode)
+                        {
+                            _pressEpisode = false;
+                            OnCanvasRelease();
+                        }
+                    };
                     _bridgePointer.Left = OnBridgeLeft;
                 }
             }
@@ -1708,6 +1776,162 @@ public partial class DocumentPage : ContentPage
             // keyboard path remains fully functional without it.
         }
     }
+
+    private void StartPointerPoll()
+    {
+        if (_pointerPollTimer is not null)
+            return;
+        try
+        {
+            var timer = Dispatcher.CreateTimer();
+            timer.Interval = TimeSpan.FromMilliseconds(16);
+            timer.Tick += (_, _) => PollPointer();
+            timer.Start();
+            _pointerPollTimer = timer;
+            CanvasTipCursor.Log(
+                $"pointer poll channel started (16 ms) thread={Environment.CurrentManagedThreadId}");
+        }
+        catch
+        {
+            // The bridge channel and the keyboard remain without it.
+        }
+    }
+
+    // The poll: read the pointer's global state and feed the same
+    // pipeline the bridge subclass feeds. Gates, all required
+    // before anything is fed: (1) this app is the foreground
+    // process, so steering never happens while the user works in
+    // another app; (2) the window physically under the pointer is
+    // this document window (its bridge or a descendant), so a
+    // window covering the canvas — another app, or this app's own
+    // settings windows — blocks steering at the covered point;
+    // (3) BridgeDocPoint accepts the point (inside the canvas,
+    // outside the drawer overlays).
+    private void PollPointer()
+    {
+        try
+        {
+            if (_bridgePointer?.BridgeHwnd is not { } bridge ||
+                bridge == IntPtr.Zero)
+                return;
+            var buttonDown = PointerPoll.LeftButtonDown;
+            var foreground = PointerPoll.ForegroundWindow;
+            var gated = foreground != IntPtr.Zero &&
+                        PointerPoll.ProcessIdOf(foreground) ==
+                        PointerPoll.CurrentProcessId &&
+                        PointerPoll.IsWithin(_topHwnd,
+                            PointerPoll.WindowUnderCursor());
+            var over = false;
+            var doc = default(SKPoint);
+            var px = 0;
+            var py = 0;
+            var hasPoint =
+                PointerPoll.TryClientPoint(bridge, out px, out py);
+            if (hasPoint && gated)
+                over = BridgeDocPoint(px, py, out doc);
+            var pointerMoved = hasPoint &&
+                (!_pollHasLast || px != _pollLastPx || py != _pollLastPy);
+            if (hasPoint)
+            {
+                _pollLastPx = px;
+                _pollLastPy = py;
+                _pollHasLast = true;
+            }
+
+            if (over)
+            {
+                if (!_pointerOverCanvas)
+                {
+                    _pointerOverCanvas = true;
+                    InvalidateCanvas();
+                }
+                // The tip cursor, applied by construction: every
+                // tick, while over the canvas.
+                if (_tipCursor is not null && _tipCursor.HasCustomCursor)
+                {
+                    _tipCursor.ApplyNow();
+                    _pollTipApplied = true;
+                }
+                if (!_pollSteerLogged)
+                {
+                    _pollSteerLogged = true;
+                    CanvasTipCursor.Log(
+                        $"poll steering live: cursor at doc {doc.X:0},{doc.Y:0}");
+                }
+                if (buttonDown && !_pollPrevButtonDown)
+                {
+                    if (!_pressEpisode)
+                    {
+                        _pressEpisode = true;
+                        OnCanvasPress(doc);
+                    }
+                }
+                else if (buttonDown && _pressEpisode && pointerMoved)
+                {
+                    OnCanvasMove(doc, true);
+                }
+                else if (!buttonDown && _pressEpisode && _pollPrevButtonDown)
+                {
+                    _pressEpisode = false;
+                    OnCanvasRelease();
+                }
+                else if (!buttonDown && pointerMoved)
+                {
+                    OnCanvasMove(doc, false);
+                }
+            }
+            else
+            {
+                if (_pointerOverCanvas)
+                {
+                    _pointerOverCanvas = false;
+                    InvalidateCanvas();
+                }
+                if (_pollTipApplied)
+                {
+                    CanvasTipCursor.RestoreArrow();
+                    _pollTipApplied = false;
+                }
+                if (!buttonDown && _pressEpisode && _pollPrevButtonDown)
+                {
+                    _pressEpisode = false;
+                    OnCanvasRelease();
+                }
+                else if (buttonDown && _pressEpisode && pointerMoved &&
+                         _mouseDrag != MouseDrag.None &&
+                         hasPoint &&
+                         BridgeDocPointClamped(px, py, out var clamped))
+                {
+                    // A drag in progress that strays off the canvas
+                    // keeps tracking, clamped to the document, the
+                    // way mouse capture kept the bridge drag alive.
+                    OnCanvasMove(clamped, true);
+                }
+            }
+            _pollPrevButtonDown = buttonDown;
+        }
+        catch
+        {
+            // The poll must never take the page down.
+        }
+    }
+
+    // BridgeDocPoint without the bounds/drawer rejection: the
+    // point is converted and clamped to the document (the same
+    // clamping the keyboard cursor uses). For drags in progress.
+    private bool BridgeDocPointClamped(int px, int py, out SKPoint doc)
+    {
+        doc = default;
+        var dip = CanvasDipRect();
+        if (dip is null)
+            return false;
+        var (canvasX, canvasY, _, _, scale) = dip.Value;
+        var relX = px / scale - canvasX;
+        var relY = py / scale - canvasY;
+        doc = DocPointFromDip(relX, relY);
+        return true;
+    }
+#endif
 
     // Convert bridge-client physical pixels to a document point.
     // False when the point is outside the canvas or inside one of
@@ -1778,6 +2002,12 @@ public partial class DocumentPage : ContentPage
         if (!BridgeDocPoint(px, py, out var doc))
             return;
         _pointerOverCanvas = true;
+        // Shared with the poll channel: a press already in its
+        // episode (the poll saw this button-down first) is not
+        // fired twice.
+        if (_pressEpisode)
+            return;
+        _pressEpisode = true;
         OnCanvasPress(doc);
     }
 
@@ -1793,7 +2023,6 @@ public partial class DocumentPage : ContentPage
             InvalidateCanvas();
         }
     }
-#endif
 
 #if WINDOWS
     // ---------- pointer self-test (diagnostic) ----------
@@ -2930,9 +3159,15 @@ public partial class DocumentPage : ContentPage
         // steering — or no custom cursor could be created.
         var showTipOutline = true;
 #if WINDOWS
+        // The outline stands down only while the tip really is
+        // the OS cursor (ApplyNow's sample says so). When the
+        // framework insists on showing the arrow, the outline
+        // stays up at the pointer: the tip the user sees is the
+        // drawn one (FM's draw half; the hide half is the part
+        // this island does not permit).
         showTipOutline = !_pointerOverCanvas ||
             _tipCursor is null || !_tipCursor.HasCustomCursor ||
-            _tipCursorOversize;
+            _tipCursorOversize || !_tipCursor.LastApplyMatched;
 #endif
         var ms = MarkerSettings.Current;
         var ink = ms.InkColor;
@@ -3387,7 +3622,10 @@ public partial class DocumentPage : ContentPage
                 var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(nativeWindow);
                 _tipCursor = CanvasTipCursor.Install(hwnd, CanvasClientRectPx);
                 if (_tipCursor is not null)
+                {
+                    _tipCursor.InstallOnTop(hwnd);
                     RegenerateTipCursor();
+                }
             }
         }
         catch
@@ -3527,6 +3765,7 @@ public partial class DocumentPage : ContentPage
 #if WINDOWS
         TryInstallTipCursor();
         TryInstallBridgePointer();
+        StartPointerPoll();
         if (_nativeKeyHandlersAttached)
             return;
         // Preferred root: the native window's Content (the true XAML root
@@ -3559,6 +3798,15 @@ public partial class DocumentPage : ContentPage
         var identity = MapVirtualKey(args.Key);
         if (identity is null)
             return;
+        // Resync modifiers from global key state: a keyup that
+        // happened while another window (e.g. the Save picker)
+        // held focus never reaches this handler, and a stale
+        // "Control down" would silently turn later keys into
+        // Ctrl+keys (it ate an arc deposit in the pass-7 harness:
+        // plain 6 and A arrived as Ctrl+6 / Ctrl+A).
+        _physicalControlDown = PointerPoll.KeyDown(0x11);
+        _physicalShiftDown = PointerPoll.KeyDown(0x10);
+        _physicalAltDown = PointerPoll.KeyDown(0x12);
         if (identity == "Control")
             _physicalControlDown = true;
         else if (identity == "Shift")
@@ -3583,6 +3831,14 @@ public partial class DocumentPage : ContentPage
         var identity = MapVirtualKey(args.Key);
         if (identity is null)
             return;
+        // Same resync as keydown, for the modifiers not being
+        // released by this very event.
+        if (identity != "Control")
+            _physicalControlDown = PointerPoll.KeyDown(0x11);
+        if (identity != "Shift")
+            _physicalShiftDown = PointerPoll.KeyDown(0x10);
+        if (identity != "Alt")
+            _physicalAltDown = PointerPoll.KeyDown(0x12);
         if (identity == "Control")
             _physicalControlDown = false;
         else if (identity == "Shift")

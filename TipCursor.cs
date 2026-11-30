@@ -104,6 +104,9 @@ internal sealed class CanvasTipCursor
     private static extern IntPtr SetCursor(IntPtr cursor);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr LoadCursor(IntPtr instance, IntPtr name);
+
+    [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int index);
 
     // The size Windows presents cursors at (SM_CXCURSOR): a custom
@@ -205,6 +208,58 @@ internal sealed class CanvasTipCursor
 
     public bool HasCustomCursor => _cursor != IntPtr.Zero;
 
+    // Seventh pass: the poll channel applies the tip directly.
+    // WM_SETCURSOR is not reliably delivered to the bridge HWND
+    // for physical mouse input in this WinUI island (see the
+    // pass-7 notes in DocumentPage), so DocumentPage's pointer
+    // poll calls this on every tick while the pointer is over
+    // the canvas. SetCursor is the same call the WM_SETCURSOR
+    // handler makes; doing it on a timer does not depend on any
+    // message being delivered to any particular HWND.
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorInfo(ref CursorInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo
+    {
+        public int Size;
+        public int Flags;
+        public IntPtr Cursor;
+        public PointInt ScreenPos;
+    }
+
+    // Whether the most recent ApplyNow left the tip as the
+    // current cursor (sampled immediately after SetCursor). The
+    // page uses it to decide whether the drawn tip outline stands
+    // down (tip really is the cursor) or stays up (the framework
+    // is showing the arrow, so the outline is the tip the user
+    // gets — FM's draw half, with the hide half unavailable).
+    public bool LastApplyMatched { get; private set; }
+
+    public void ApplyNow()
+    {
+        if (_cursor == IntPtr.Zero)
+            return;
+        SetCursor(_cursor);
+        _appliedCount++;
+        var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
+        var ok = GetCursorInfo(ref info);
+        var matched = ok && info.Cursor == _cursor;
+        if (matched != LastApplyMatched || _appliedCount is 1 or 100 or 1000)
+            Log($"tip cursor applied x{_appliedCount} " +
+                $"thread={Environment.CurrentManagedThreadId} " +
+                $"current=0x{info.Cursor.ToInt64():X} tip=0x{_cursor.ToInt64():X} " +
+                $"match={matched}");
+        LastApplyMatched = matched;
+    }
+
+    // Restore the standard arrow once, when the poll finds the
+    // pointer has left the canvas after applying the tip.
+    public static void RestoreArrow()
+    {
+        SetCursor(LoadCursor(IntPtr.Zero, (IntPtr)32512)); // IDC_ARROW
+    }
+
     public static CanvasTipCursor? Install(IntPtr topHwnd,
         Func<(double X, double Y, double Width, double Height)?> canvasClientRectPx)
     {
@@ -230,6 +285,13 @@ internal sealed class CanvasTipCursor
             ByWindow.TryGetValue(hWnd, out var self) &&
             self._cursor != IntPtr.Zero && self.PointerOverCanvas())
         {
+            // Let the island's own handling run FIRST (it sets
+            // the framework's cursor), then set the tip: in this
+            // WinUI island the framework's cursor application
+            // overrides a SetCursor made before it (measured in
+            // pass 7: GetCursorInfo immediately after SetCursor
+            // already showed the arrow). Last writer wins.
+            DefSubclassProc(hWnd, msg, wParam, lParam);
             SetCursor(self._cursor);
             self._appliedCount++;
             if (self._appliedCount == 1)
@@ -237,6 +299,40 @@ internal sealed class CanvasTipCursor
             return (IntPtr)1;
         }
         return DefSubclassProc(hWnd, msg, wParam, lParam);
+    }
+
+    // The same post-framework application on the TOP window:
+    // WM_SETCURSOR is also delivered there, and the framework's
+    // cursor handling for the island hangs off that window.
+    private static readonly Dictionary<IntPtr, CanvasTipCursor> ByTopWindow = new();
+    private static readonly SubclassProc TopProc = OnTopMessage;
+
+    public void InstallOnTop(IntPtr topHwnd)
+    {
+        if (topHwnd == IntPtr.Zero || ByTopWindow.ContainsKey(topHwnd))
+            return;
+        if (SetWindowSubclass(topHwnd, TopProc, (UIntPtr)3, IntPtr.Zero))
+        {
+            ByTopWindow[topHwnd] = this;
+            Log("tip cursor subclass on top hwnd (post-framework)");
+        }
+    }
+
+    private static IntPtr OnTopMessage(
+        IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, UIntPtr id, IntPtr data)
+    {
+        var result = DefSubclassProc(hWnd, msg, wParam, lParam);
+        if (msg == WmSetCursor &&
+            ByTopWindow.TryGetValue(hWnd, out var self) &&
+            self._cursor != IntPtr.Zero && self.PointerOverCanvas())
+        {
+            SetCursor(self._cursor);
+            self._appliedCount++;
+            if (self._appliedCount == 1)
+                Log("tip cursor applied over canvas (top)");
+            return (IntPtr)1;
+        }
+        return result;
     }
 
     // Replace the cursor image with a newly rendered tip. The bitmap
@@ -253,7 +349,7 @@ internal sealed class CanvasTipCursor
         }
         var old = _cursor;
         _cursor = created;
-        Log($"tip cursor created {bitmap.Width}x{bitmap.Height} hotspot {hotspotX},{hotspotY}");
+        Log($"tip cursor created {bitmap.Width}x{bitmap.Height} hotspot {hotspotX},{hotspotY} handle=0x{created.ToInt64():X}");
         if (old != IntPtr.Zero)
             DestroyCursor(old);
     }
@@ -532,5 +628,100 @@ internal sealed class CanvasBridgePointer
         }
         return DefSubclassProc(hWnd, msg, wParam, lParam);
     }
+}
+
+// Seventh pass: polling access to the REAL pointer state. The
+// bridge subclass (above) only sees mouse messages that Windows
+// delivers to the bridge HWND; with a physical mouse those
+// messages do not arrive in practice (the diagnostic log for the
+// user's 2026-11-29 session shows exactly two bridge moves, both
+// at startup, and no presses, across minutes of physical use
+// while physical keys logged throughout). These calls read the
+// pointer's global state instead — position, button, foreground
+// window, window under the pointer — which is true for a
+// physical mouse by construction, and which a test harness can
+// also drive honestly (SetCursorPos moves the real position;
+// mouse_event/SendInput set the real button state).
+internal static class PointerPoll
+{
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out PointInt point);
+
+    [DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hWnd, ref PointInt point);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(PointInt point);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointInt
+    {
+        public int X;
+        public int Y;
+    }
+
+    private const int VkLButton = 0x01;
+
+    public static IntPtr ForegroundWindow => GetForegroundWindow();
+
+    public static uint ProcessIdOf(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return 0;
+        GetWindowThreadProcessId(hwnd, out var pid);
+        return pid;
+    }
+
+    public static uint CurrentProcessId => (uint)Environment.ProcessId;
+
+    public static bool LeftButtonDown =>
+        (GetAsyncKeyState(VkLButton) & 0x8000) != 0;
+
+    // A key's global state right now (used to resync the page's
+    // modifier tracking, whose keyup can be missed when focus
+    // moves to another window mid-chord).
+    public static bool KeyDown(int virtualKey) =>
+        (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+
+    // The pointer position in the given HWND's client coordinates
+    // (physical pixels), from the global cursor position.
+    public static bool TryClientPoint(IntPtr hwnd, out int px, out int py)
+    {
+        px = 0;
+        py = 0;
+        if (hwnd == IntPtr.Zero)
+            return false;
+        if (!GetCursorPos(out var point))
+            return false;
+        if (!ScreenToClient(hwnd, ref point))
+            return false;
+        px = point.X;
+        py = point.Y;
+        return true;
+    }
+
+    // The HWND the pointer is physically over right now.
+    public static IntPtr WindowUnderCursor()
+    {
+        if (!GetCursorPos(out var point))
+            return IntPtr.Zero;
+        return WindowFromPoint(point);
+    }
+
+    public static bool IsWithin(IntPtr ancestor, IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && ancestor != IntPtr.Zero &&
+        (hwnd == ancestor || IsChild(ancestor, hwnd));
 }
 #endif
