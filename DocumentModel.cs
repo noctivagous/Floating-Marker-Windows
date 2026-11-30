@@ -100,6 +100,18 @@ public sealed class DocStroke
     // FM's RepresentationMode names, as shown in Marker Settings.
     public string RepresentationMode { get; set; } = "stroke only";
 
+    // Shape-key record (batch 2): when a shape tool (U / Y / J)
+    // deposited this stroke, the slot's shape name and the
+    // authored mode points — FM's FMShapeKeyDrawable keeps exactly
+    // this on the deposited drawable (pointsArrayForModeBounds).
+    // Null for ordinary strokes.
+    public string? ShapeKeyName { get; set; }
+    // The tool that deposited it ("rectByTwoLines",
+    // "ellipseByTwoAxes", "shapeInQuad"); the slot shape above is
+    // FM's concept, this is the port's addition to the record.
+    public string? ShapeTool { get; set; }
+    public List<Vec2> ShapeModePoints { get; } = new();
+
     private SKPath? _outlineCache;
     private List<Vec2>? _spineCache;
 
@@ -121,8 +133,11 @@ public sealed class DocStroke
             Tip = Tip,
             Closed = Closed,
             RepresentationMode = RepresentationMode,
+            ShapeKeyName = ShapeKeyName,
+            ShapeTool = ShapeTool,
         };
         clone.Points.AddRange(Points.Select(p => p.Clone()));
+        clone.ShapeModePoints.AddRange(ShapeModePoints);
         return clone;
     }
 

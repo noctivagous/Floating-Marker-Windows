@@ -238,6 +238,28 @@ namespace FloatingMarkerWindows;
 // The magnification menu zooms about the canvas centre through
 // the same ApplyMagnification, so menu, wheel and status readout
 // (Zoom + View) never disagree.
+//
+// Shape tools (batch 2): FM's multistate drawing entities, on
+// their own keys (FM's keyboard map, Mac keycodes -> the same
+// physical keys): U = Rectangle By Two Lines, Y = Ellipse By Two
+// Axes, J = Shape in Quad. The scheme is FM's: each press of the
+// tool's key deposits the steered cursor as the next authored
+// point; steering between presses trails the next point live;
+// the End key (A) deposits early from the final state or escapes
+// before it (DrawingEntity.end()); Escape/Q escapes; pressing
+// another entity's key escapes the current one first. Rect takes
+// 3 points, ellipse 3, quad 4. The constructions live in
+// Engine/Shapes.cs: the quad is FM's own NCTQuad homography of
+// the slot shape (default ellipse, flattened — FM's own
+// pipeline); the rectangle (parallelogram completion of the two
+// perimeter lines) and the ellipse (NibGlider's centre + two
+// radius distances) complete constructions FM Mac left
+// unfinished — its rect/ellipse entities collect the points and
+// preview the lines but never build or deposit a shape. A
+// deposited shape is an ordinary closed stroke (hard-corner
+// points) carrying FM's shape-key record: the slot shape name
+// and the authored mode points (FMShapeKeyDrawable's
+// pointsArrayForModeBounds), saved in fmkr:FMSPShapeKeyInfo.
 public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
@@ -327,6 +349,26 @@ public partial class DocumentPage : ContentPage
 
     private ArcStage _arcStage = ArcStage.None;
     private int _arcOwnPoints;
+
+    // Shape tools (batch 2): the active multistate entity and its
+    // FIXED authored points; the trailing point is the cursor
+    // itself, exactly as FM's entities keep pointsArrayForCurrent
+    // Mode with the last point following the mouse.
+    private enum ShapeKind { None, RectByTwoLines, EllipseByTwoAxes, ShapeInQuad }
+
+    private ShapeKind _shapeKind = ShapeKind.None;
+    private readonly List<SKPoint> _shapePoints = new();
+
+    private static int ShapePressesNeeded(ShapeKind kind) =>
+        kind == ShapeKind.ShapeInQuad ? 4 : 3;
+
+    private string ShapeStatusName() => _shapeKind switch
+    {
+        ShapeKind.RectByTwoLines => "RectByTwoLines",
+        ShapeKind.EllipseByTwoAxes => "EllipseByTwoAxes",
+        ShapeKind.ShapeInQuad => "ShapeInQuad",
+        _ => "",
+    };
     private string? _currentFilePath;
     private string _inkColorName = "Black";
     private bool _inkOpen = true;
@@ -965,7 +1007,8 @@ public partial class DocumentPage : ContentPage
         {
             TryPointEditKey(identity, stroke);
         }
-        else if (!stroke.Control && identity == "Tab" && _livePoints.Count == 0)
+        else if (!stroke.Control && identity == "Tab" && _livePoints.Count == 0 &&
+                 _shapeKind == ShapeKind.None)
         {
             SelectAtCursor(backward: stroke.Shift);
         }
@@ -987,6 +1030,7 @@ public partial class DocumentPage : ContentPage
             DeleteSelected();
         }
         else if (!stroke.Control && identity == "C" && _livePoints.Count == 0 &&
+                 _shapeKind == ShapeKind.None &&
                  _mode is EditMode.Idle or EditMode.Selected)
         {
             // FM's Rectangle Select key. C is also the facing-B bow
@@ -2876,8 +2920,30 @@ public partial class DocumentPage : ContentPage
     // the top of this file.
     private bool TryDrawingKey(string identity)
     {
+        // Shape tools (batch 2) intercept first: while a shape is
+        // in progress, its own key advances it, A ends it (deposit
+        // from the final state, escape before it — FM's
+        // DrawingEntity.end()), Escape/Q escapes it, and any other
+        // drawing key escapes the shape and then acts normally
+        // (FM escapes the current activity when another activity
+        // begins).
+        if (_shapeKind != ShapeKind.None)
+        {
+            switch (identity)
+            {
+                case "U": ShapeKeyPress(ShapeKind.RectByTwoLines); return true;
+                case "Y": ShapeKeyPress(ShapeKind.EllipseByTwoAxes); return true;
+                case "J": ShapeKeyPress(ShapeKind.ShapeInQuad); return true;
+                case "A": EndShape(); return true;
+                case "Escape": case "Q": CancelShape(); return true;
+            }
+            CancelShape();
+        }
         switch (identity)
         {
+            case "U": ShapeKeyPress(ShapeKind.RectByTwoLines); return true;
+            case "Y": ShapeKeyPress(ShapeKind.EllipseByTwoAxes); return true;
+            case "J": ShapeKeyPress(ShapeKind.ShapeInQuad); return true;
             case "F": DepositPoint(DocPointKind.BSpline); return true;
             case "S": DepositPoint(DocPointKind.BSpline); return true;
             case "D": DepositPoint(DocPointKind.RoundedCorner); return true;
@@ -2902,6 +2968,214 @@ public partial class DocumentPage : ContentPage
                 return true;
             case "X": _document.Redo(); ResetEditState(); return true;
             default: return false;
+        }
+    }
+
+    // ---------- shape tools (batch 2) ----------
+
+    // One press of a shape tool's key (FM's entity keyPress
+    // handlers): from idle it starts the entity with the cursor as
+    // the first authored point; each further press fixes the
+    // trailing point at the cursor; the press that would fix the
+    // last point deposits instead. Pressing a DIFFERENT tool's key
+    // escapes the current entity and starts the new one (FM's
+    // rule); starting a shape while a stroke is live escapes the
+    // stroke (FM's escapeCurrentActivity on entering multistate).
+    private void ShapeKeyPress(ShapeKind kind)
+    {
+        if (_mode == EditMode.Selected)
+            ResetEditState();
+        if (_shapeKind != kind)
+        {
+            CancelShape();
+            if (_livePoints.Count > 0)
+                CancelLiveStroke();
+            if (_arcStage != ArcStage.None)
+                CancelArcSequence();
+            _shapeKind = kind;
+            _shapePoints.Clear();
+        }
+        if (_shapePoints.Count >= ShapePressesNeeded(kind) - 1)
+        {
+            _shapePoints.Add(_cursor);
+            DepositShape();
+            return;
+        }
+        _shapePoints.Add(_cursor);
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    // FM's DrawingEntity.end() (the End key, A): at the workflow's
+    // final state it deposits with the trailing point where the
+    // cursor stands; before it, it escapes.
+    private void EndShape()
+    {
+        if (_shapePoints.Count >= ShapePressesNeeded(_shapeKind) - 1)
+        {
+            _shapePoints.Add(_cursor);
+            DepositShape();
+        }
+        else
+        {
+            CancelShape();
+        }
+    }
+
+    private void CancelShape()
+    {
+        if (_shapeKind == ShapeKind.None)
+            return;
+        _shapeKind = ShapeKind.None;
+        _shapePoints.Clear();
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    // Build the shape's geometry from the authored points (fixed
+    // points + the cursor, already appended by the caller) and
+    // commit it as an ordinary closed stroke with the current tip
+    // settings, carrying the shape-key record. Degenerate
+    // geometry (FM's quad solve divides by zero here) deposits
+    // nothing.
+    private void DepositShape()
+    {
+        var kind = _shapeKind;
+        var authored = _shapePoints.Select(p => new Vec2(p.X, p.Y)).ToList();
+        List<Vec2> geometry;
+        string slotShape;
+        switch (kind)
+        {
+            case ShapeKind.RectByTwoLines:
+                geometry = Shapes.RectangleByTwoLines(authored[0], authored[1], authored[2]).ToList();
+                slotShape = "rectangle";
+                break;
+            case ShapeKind.EllipseByTwoAxes:
+                geometry = Shapes.EllipseByTwoAxes(authored[0], authored[1], authored[2]);
+                slotShape = "ellipse";
+                break;
+            case ShapeKind.ShapeInQuad:
+                geometry = Shapes.ShapeInQuadEllipse(authored[0], authored[1], authored[2], authored[3]);
+                slotShape = "ellipse";
+                break;
+            default:
+                CancelShape();
+                return;
+        }
+        _shapeKind = ShapeKind.None;
+        _shapePoints.Clear();
+        if (geometry.Count < 2)
+        {
+            InvalidateCanvas();
+            UpdateStatus();
+            return;
+        }
+        var ms = MarkerSettings.Current;
+        var ds = DrawingSettings.Current;
+        var stroke = new DocStroke
+        {
+            InkColor = FmkrFile.ToSk(ms.InkColor),
+            Tip = ms.BrushTip,
+            Closed = true,
+            RepresentationMode = ms.RepresentationMode,
+            ShapeKeyName = slotShape,
+            ShapeTool = kind switch
+            {
+                ShapeKind.RectByTwoLines => "rectByTwoLines",
+                ShapeKind.EllipseByTwoAxes => "ellipseByTwoAxes",
+                ShapeKind.ShapeInQuad => "shapeInQuad",
+                _ => null,
+            },
+        };
+        stroke.ShapeModePoints.AddRange(authored);
+        foreach (var point in geometry)
+        {
+            stroke.Points.Add(new DocPoint
+            {
+                X = point.X,
+                Y = point.Y,
+                Kind = DocPointKind.HardCorner,
+                AzimuthRad = ms.AzimuthDegrees * Math.PI / 180.0,
+                BrushWidth = ms.BrushWidth,
+                BrushHeight = ms.TipHeight,
+                CornerRoundingType = ds.CornerRoundingType,
+                RoundedCornerSegmentLength = ds.CornerLength,
+            });
+        }
+        // CommitStroke fires Changed: redraw + status refresh.
+        _document.CommitStroke(stroke);
+        InvalidateCanvas();
+        UpdateStatus();
+    }
+
+    // The shape in progress, for the preview and the status
+    // readout: authored points with the cursor appended as the
+    // trailing point, and the geometry they currently build (null
+    // until enough points exist — FM previews the bare lines
+    // until then too).
+    private List<Vec2>? ShapeGeometrySoFar()
+    {
+        if (_shapeKind == ShapeKind.None)
+            return null;
+        var pts = _shapePoints.Select(p => new Vec2(p.X, p.Y)).ToList();
+        pts.Add(new Vec2(_cursor.X, _cursor.Y));
+        try
+        {
+            return _shapeKind switch
+            {
+                ShapeKind.RectByTwoLines when pts.Count >= 3 =>
+                    Shapes.RectangleByTwoLines(pts[0], pts[1], pts[2]).ToList(),
+                ShapeKind.EllipseByTwoAxes when pts.Count >= 3 =>
+                    Shapes.EllipseByTwoAxes(pts[0], pts[1], pts[2]),
+                ShapeKind.ShapeInQuad when pts.Count >= 4 =>
+                    Shapes.ShapeInQuadEllipse(pts[0], pts[1], pts[2], pts[3]),
+                _ => null,
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void DrawShapePreview(SKCanvas canvas)
+    {
+        // FM's underlay: the authored lines through the fixed
+        // points and the trailing point at the cursor.
+        using var underlay = new SKPaint
+        {
+            Color = new SKColor(90, 90, 90), IsStroke = true,
+            StrokeWidth = 1.2f / (float)_magnification, IsAntialias = true,
+        };
+        using var underlayPath = new SKPath();
+        var first = true;
+        foreach (var p in _shapePoints)
+        {
+            if (first) { underlayPath.MoveTo(p); first = false; }
+            else underlayPath.LineTo(p);
+        }
+        if (first) underlayPath.MoveTo(_cursor);
+        else underlayPath.LineTo(_cursor);
+        canvas.DrawPath(underlayPath, underlay);
+        // The shape the current points build, in the ink colour.
+        var geometry = ShapeGeometrySoFar();
+        if (geometry is { Count: >= 2 })
+        {
+            var ms = MarkerSettings.Current;
+            using var shapePaint = new SKPaint
+            {
+                Color = FmkrFile.ToSk(ms.InkColor), IsStroke = true,
+                StrokeWidth = 1.6f / (float)_magnification, IsAntialias = true,
+            };
+            using var shapePath = new SKPath();
+            for (var i = 0; i < geometry.Count; i++)
+            {
+                var p = new SKPoint((float)geometry[i].X, (float)geometry[i].Y);
+                if (i == 0) shapePath.MoveTo(p);
+                else shapePath.LineTo(p);
+            }
+            shapePath.Close();
+            canvas.DrawPath(shapePath, shapePaint);
         }
     }
 
@@ -3375,6 +3649,9 @@ public partial class DocumentPage : ContentPage
             (_rectActive ? " · Rectangle select" : "") +
             (_arcStage == ArcStage.Through ? " · Arc: through point next" :
              _arcStage == ArcStage.End ? " · Arc: end point next" : "") +
+            (_shapeKind != ShapeKind.None
+                ? $" · Shape: {ShapeStatusName()} {_shapePoints.Count + 1}/{ShapePressesNeeded(_shapeKind)}"
+                : "") +
             (string.IsNullOrEmpty(_lastSetting) ? "" : $" · Set: {_lastSetting}");
     }
 
@@ -3514,6 +3791,8 @@ public partial class DocumentPage : ContentPage
         }
         if (_livePoints.Count > 0)
             DrawStroke(canvas, LiveStroke(), live: true);
+        if (_shapeKind != ShapeKind.None)
+            DrawShapePreview(canvas);
 
         // The selection, over the committed strokes: every selected
         // stroke is traced and washed so the set reads at a glance.

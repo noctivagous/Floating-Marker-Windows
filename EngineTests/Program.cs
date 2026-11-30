@@ -493,6 +493,77 @@ Check("resolved spine ends exactly at the last authored point (open, mixed, arc)
         Pt("c", 260, 160, PointKind.ArcByThreeEnd)));
 });
 
+// ---------- shape constructions (batch 2) ----------
+// Rectangle/Ellipse completions and the NCTQuad homography port;
+// see Engine/Shapes.cs for the provenance of each rule.
+
+Check("rectangle by two lines: fourth corner is the parallelogram completion", () =>
+{
+    var axis = Shapes.RectangleByTwoLines(new Vec2(0, 0), new Vec2(100, 0), new Vec2(100, 50));
+    Assert(axis.Length == 4, "four corners");
+    NearPoint(axis[3], new Vec2(0, 50), 1e-9, "axis-aligned fourth corner");
+    var slanted = Shapes.RectangleByTwoLines(new Vec2(10, 10), new Vec2(110, 30), new Vec2(90, 90));
+    NearPoint(slanted[0], new Vec2(10, 10), 1e-9, "authored p0 kept");
+    NearPoint(slanted[1], new Vec2(110, 30), 1e-9, "authored p1 kept");
+    NearPoint(slanted[2], new Vec2(90, 90), 1e-9, "authored p2 kept");
+    NearPoint(slanted[3], new Vec2(-10, 70), 1e-9, "slanted fourth corner");
+});
+
+Check("ellipse by two axes: centre first point, radii are distances (NG rule)", () =>
+{
+    var pts = Shapes.EllipseByTwoAxes(new Vec2(200, 200), new Vec2(260, 200), new Vec2(200, 150));
+    Assert(pts.Count == Shapes.EllipseSegments, "72 samples");
+    NearPoint(pts[0], new Vec2(260, 200), 1e-9, "sample 0 at +rx");
+    NearPoint(pts[18], new Vec2(200, 250), 1e-9, "sample 18 at +ry (y-down)");
+    foreach (var p in pts)
+    {
+        var q = Math.Pow((p.X - 200) / 60, 2) + Math.Pow((p.Y - 200) / 50, 2);
+        Near(q, 1, 1e-9, "sample on the ellipse");
+    }
+    // Radii are distances, not axis projections: a 3-4-5 point.
+    var diag = Shapes.EllipseByTwoAxes(new Vec2(0, 0), new Vec2(30, 40), new Vec2(0, 25));
+    NearPoint(diag[0], new Vec2(50, 0), 1e-9, "rx = |(30,40)| = 50");
+    Assert(Shapes.EllipseByTwoAxes(new Vec2(5, 5), new Vec2(5, 5), new Vec2(9, 9)).Count == 0,
+        "zero radius deposits nothing");
+});
+
+Check("quad homography: corners exact, centre matches the hand-solved NCTQuad values", () =>
+{
+    var square = new Shapes.QuadHomography(
+        new Vec2(0, 0), new Vec2(100, 0), new Vec2(100, 100), new Vec2(0, 100));
+    Assert(square.Valid, "square valid");
+    NearPoint(square.Map(0, 0), new Vec2(0, 100), 1e-9, "U0 V0 = bottom-left");
+    NearPoint(square.Map(1, 0), new Vec2(100, 100), 1e-9, "U1 V0 = bottom-right");
+    NearPoint(square.Map(0, 1), new Vec2(0, 0), 1e-9, "U0 V1 = top-left");
+    NearPoint(square.Map(1, 1), new Vec2(100, 0), 1e-9, "U1 V1 = top-right");
+    // Trapezoid solved by hand from NCTQuad.solvePerspective:
+    // T=20000, G=1, H=0.5, A=100, D=0, B=-25, E=-50.
+    var trap = new Shapes.QuadHomography(
+        new Vec2(0, 0), new Vec2(200, 0), new Vec2(150, 100), new Vec2(50, 100));
+    Assert(trap.Valid, "trapezoid valid");
+    NearPoint(trap.Map(0.5, 0.5), new Vec2(100, 200.0 / 3), 1e-9, "trapezoid centre");
+    var flat = new Shapes.QuadHomography(
+        new Vec2(0, 0), new Vec2(50, 0), new Vec2(100, 0), new Vec2(0, 0));
+    Assert(!flat.Valid, "collinear quad rejected");
+});
+
+Check("shape in quad: inscribed ellipse maps through the homography", () =>
+{
+    var inSquare = Shapes.ShapeInQuadEllipse(
+        new Vec2(0, 0), new Vec2(100, 0), new Vec2(100, 100), new Vec2(0, 100));
+    Assert(inSquare.Count == Shapes.EllipseSegments, "72 mapped samples");
+    NearPoint(inSquare[0], new Vec2(100, 50), 1e-9, "sample 0 at right-middle of square");
+    NearPoint(inSquare[36], new Vec2(0, 50), 1e-9, "sample 36 at left-middle of square");
+    var inTrap = Shapes.ShapeInQuadEllipse(
+        new Vec2(0, 0), new Vec2(200, 0), new Vec2(150, 100), new Vec2(50, 100));
+    // Source sample 0 = bounds right-middle (200,50): U=1, V=0.5
+    // -> (166.666..., 66.666...) by the hand-solved coefficients.
+    NearPoint(inTrap[0], new Vec2(500.0 / 3, 200.0 / 3), 1e-9, "trapezoid sample 0");
+    Assert(Shapes.ShapeInQuadEllipse(
+        new Vec2(0, 0), new Vec2(50, 0), new Vec2(100, 0), new Vec2(0, 0)).Count == 0,
+        "degenerate quad deposits nothing");
+});
+
 Console.WriteLine($"TESTS: {passed + failed} run, {passed} passed, {failed} failed");
 if (failures.Count > 0)
 {

@@ -25,6 +25,7 @@ namespace FloatingMarkerWindows;
 //               azimuth=<radians>, brushSize="w,h")
 //               [fmkr:FMSPRoundedCornerInfo]
 //               [fmkr:FMSPBowedInfo]
+//             [fmkr:FMSPShapeKeyInfo] (batch 2: shape-tool record)
 //
 // Numbers are invariant-culture (the byte-level format is the
 // contract; the writing machinery is .NET's, per the port's standing
@@ -133,8 +134,24 @@ public static class FmkrFile
         var record = new XElement(Fmkr + "FMStroke");
         if (stroke.Tip == BrushTipKind.Uniform)
             record.Add(new XAttribute("closeUniformBezier", stroke.Closed ? "true" : "false"));
+        // Closed-ness for every tip (batch 2): the visible path
+        // data cannot carry it for shape tips (their outline is a
+        // closed path either way), so the record states it. Only
+        // written when true, so open strokes' files are unchanged.
+        if (stroke.Closed)
+            record.Add(new XAttribute("closed", "true"));
         foreach (var point in stroke.Points)
             record.Add(BuildPointElement(point));
+        if (stroke.ShapeKeyName is not null)
+        {
+            var shapeInfo = new XElement(Fmkr + "FMSPShapeKeyInfo",
+                new XAttribute("shape", stroke.ShapeKeyName),
+                new XAttribute("modePoints",
+                    string.Join(";", stroke.ShapeModePoints.Select(p => $"{Num(p.X)},{Num(p.Y)}"))));
+            if (stroke.ShapeTool is not null)
+                shapeInfo.Add(new XAttribute("tool", stroke.ShapeTool));
+            record.Add(shapeInfo);
+        }
         path.Add(record);
         return path;
     }
@@ -307,6 +324,31 @@ public static class FmkrFile
                     Math.Clamp(ParseNum((string?)bowed.Attribute("lineInterpolationDualDistance") ?? "0"), 0, 1));
             }
             stroke.Points.Add(point);
+        }
+        // Closed-ness (batch 2): read back the record attribute;
+        // closeUniformBezier covers files written before it (the
+        // flag was previously dropped on load, so closed strokes
+        // reopened as open).
+        stroke.Closed =
+            (string?)record.Attribute("closed") == "true" ||
+            (string?)record.Attribute("closeUniformBezier") == "true";
+        var shapeInfo = record.Elements()
+            .FirstOrDefault(c => c.Name.LocalName == "FMSPShapeKeyInfo");
+        if (shapeInfo is not null)
+        {
+            stroke.ShapeKeyName = (string?)shapeInfo.Attribute("shape");
+            stroke.ShapeTool = (string?)shapeInfo.Attribute("tool");
+            var modePoints = (string?)shapeInfo.Attribute("modePoints");
+            if (!string.IsNullOrEmpty(modePoints))
+            {
+                foreach (var pair in modePoints.Split(';'))
+                {
+                    var xy = pair.Split(',');
+                    if (xy.Length > 1)
+                        stroke.ShapeModePoints.Add(
+                            new Vec2(ParseNum(xy[0]), ParseNum(xy[1])));
+                }
+            }
         }
         return stroke.Points.Count > 0 ? stroke : null;
     }
