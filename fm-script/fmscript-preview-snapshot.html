@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>FMScript Preview</title>
+<style>
+  :root{
+    --bg:#101214;
+    --panel:#17191c;
+    --panel-2:#1d2024;
+    --panel-3:#23262b;
+    --line:#33373d;
+    --line-soft:#2a2e33;
+    --text:#e8eaec;
+    --muted:#9aa1a8;
+    --faint:#6f767e;
+    --chip-bg:#262a2f;
+    --chip-line:#3d4249;
+    --prop-bg:#d8cf4a;
+    --prop-text:#1a1a12;
+    --cond-bg:#c7c7c2;
+    --cond-text:#191b1d;
+    --body-bg:#f0f0ec;
+    --body-text:#1c1e20;
+    --accent:#c9b458;
+    --xml-tag:#8ecae6;
+    --xml-attr:#e0c97a;
+    --xml-val:#a8d5a2;
+    --xml-text:#c9ced4;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    font-size:14px;
+    line-height:1.45;
+    -webkit-font-smoothing:antialiased;
+  }
+  button{min-height:36px}
+  .wrap{max-width:980px;margin:0 auto;padding:16px 14px 40px}
+
+  /* ---------- Toggle ---------- */
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+  .toggle{display:inline-flex;border:1px solid var(--line);background:var(--panel);padding:3px;gap:3px}
+  .toggle button{
+    appearance:none;border:0;background:transparent;color:var(--muted);
+    font:inherit;font-size:12px;letter-spacing:.06em;text-transform:uppercase;
+    padding:8px 16px;cursor:pointer;min-width:110px;
+  }
+  .toggle button[aria-pressed="true"]{background:var(--panel-3);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+  .toggle button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .topbar-label{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+
+  /* ---------- Document header ---------- */
+  .doc-head{
+    border:1px solid var(--line);background:var(--panel);
+    padding:14px 16px;display:flex;flex-wrap:wrap;gap:14px 20px;align-items:flex-start;
+  }
+  .doc-title{font-size:22px;font-weight:700;letter-spacing:.01em;line-height:1.1}
+  .doc-title small{display:block;font-size:11px;font-weight:400;letter-spacing:.14em;text-transform:uppercase;color:var(--faint);margin-bottom:5px}
+  .head-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}
+  .meta-block{display:flex;flex-direction:column;gap:4px}
+  .chip{
+    display:inline-flex;align-items:center;gap:6px;
+    border:1px solid var(--chip-line);background:var(--chip-bg);
+    padding:5px 9px;font-size:12px;line-height:1.3;white-space:nowrap;
+  }
+  .chip .k{color:var(--faint)}
+  .chip .v{color:var(--text);font-weight:600}
+  .chip-note{font-size:11px;color:var(--muted);max-width:340px;line-height:1.4}
+
+  /* ---------- Sections ---------- */
+  section{margin-top:22px}
+  .sec-label{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin:0 0 8px 2px;font-weight:600}
+  .sec-label.plain{text-transform:none;letter-spacing:0;font-size:15px;color:var(--text)}
+
+  /* ---------- logic flow ---------- */
+  .if-shell{border:1px solid #000;background:#26282b;padding:8px;position:relative}
+  .if-grid{display:grid;grid-template-columns:1.35fr 1fr 1fr;gap:2px;background:#26282b}
+  .branch{display:flex;flex-direction:column;min-width:0}
+  .cond{
+    background:var(--cond-bg);color:var(--cond-text);position:relative;
+    padding:10px 8px 13px;font-size:12.5px;line-height:1.55;min-height:58px;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  }
+  .prop{
+    display:inline-flex;align-items:center;gap:3px;
+    background:var(--prop-bg);color:var(--prop-text);
+    padding:1px 6px 2px;font-weight:600;font-size:12.5px;white-space:nowrap;
+  }
+  .prop .f{font-style:italic;font-weight:700;opacity:.75;font-size:11.5px}
+  .dial{display:block}
+  .turn{
+    position:absolute;left:50%;bottom:-9px;transform:translateX(-50%);z-index:2;
+    width:18px;height:18px;background:#26282b;border:1px solid var(--accent);
+    display:grid;place-items:center;color:var(--accent);line-height:0;
+  }
+  .branch-body{
+    background:var(--body-bg);color:var(--body-text);
+    padding:9px 9px 8px;flex:1;min-height:64px;
+    display:flex;flex-direction:column;gap:6px;
+  }
+  .body-op{
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    border:1px solid #c9c9c2;background:#fbfbf7;
+    padding:6px 8px;min-width:0;
+  }
+  .body-op svg{flex:none;color:#1c1e20}
+  .body-name{font-weight:700;letter-spacing:.06em;font-size:12px;white-space:nowrap}
+  .body-arg{
+    margin-left:auto;display:inline-flex;align-items:center;gap:5px;
+    border:1px solid #b9b9b0;background:#ecece4;padding:3px 7px;
+    font-size:10.5px;font-weight:700;letter-spacing:.05em;white-space:nowrap;
+  }
+  .body-arg svg{color:#6b6420}
+  .unit-ref{border-color:#8f8f86;background:#26282b;color:#e8eaec}
+  .unit-ref svg{color:#c9b458}
+  .unit-ref .body-name{color:#e8eaec}
+  .unit-tag{
+    margin-left:auto;font-size:9.5px;letter-spacing:.14em;font-weight:700;
+    border:1px solid #3d4249;background:#1d2024;color:#c9b458;padding:3px 6px;white-space:nowrap;
+  }
+  /* logic-flow configuration strip */
+  .logic-config{
+    display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    background:#1d2024;border:1px solid var(--line);
+    padding:6px 8px;margin-bottom:8px;
+  }
+  .logic-config .lc-label{font-size:10px;letter-spacing:.14em;color:var(--faint);font-weight:700}
+  .seg{display:inline-flex;border:1px solid var(--chip-line);background:var(--panel);padding:2px;gap:2px}
+  .seg button{
+    appearance:none;border:0;background:transparent;color:var(--muted);
+    font:inherit;font-size:11px;letter-spacing:.06em;font-weight:700;
+    padding:5px 11px;cursor:pointer;min-height:32px;
+  }
+  .seg button[aria-pressed="true"]{background:var(--panel-3);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+  .seg button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .add-branch{
+    margin-left:auto;display:inline-flex;align-items:center;gap:7px;
+    border:1px dashed var(--chip-line);background:var(--chip-bg);color:var(--text);
+    font:inherit;font-size:11px;letter-spacing:.08em;font-weight:700;
+    padding:6px 11px;cursor:pointer;min-height:32px;
+  }
+  .add-branch .plus{
+    width:16px;height:16px;display:grid;place-items:center;flex:none;
+    border:1px solid var(--accent);color:var(--accent);font-size:13px;line-height:1;
+  }
+  .add-branch:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .add-tile{
+    border:1px dashed #4a4e54;background:#2e3033;color:var(--muted);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+    font-size:10.5px;letter-spacing:.1em;font-weight:700;min-height:64px;padding:10px 6px;text-align:center;
+  }
+  .add-tile .plus{
+    width:20px;height:20px;display:grid;place-items:center;
+    border:1px solid var(--accent);color:var(--accent);font-size:15px;line-height:1;
+  }
+  .if-empty{background:#2e3033;min-height:40px}
+  .if-foot{background:#3a3d40;height:10px;margin-top:2px}
+  /* logic flow along the table edges */
+  .flow-line{position:absolute;top:50%;height:2px;background:#7a6f35}
+  .flow-top{position:relative;height:26px}
+  .flow-top .flow-line{left:30px;right:4px}
+  .flow-return{position:relative;height:22px;z-index:2}
+  .flow-return .flow-line{left:20.15%;right:6px}
+  .flow-out{position:relative;height:22px}
+  .flow-tag{
+    position:absolute;top:50%;transform:translateY(-50%);
+    font-size:9.5px;letter-spacing:.12em;color:var(--faint);white-space:nowrap;
+  }
+  .flow-arr{
+    position:absolute;transform:translate(-50%,-50%);
+    color:var(--accent);background:#26282b;line-height:0;
+  }
+  @media (max-width:560px){
+    .if-grid{grid-template-columns:1fr 1fr}
+    .branch.c3{grid-column:1 / -1}
+    .cond{font-size:12px;min-height:0}
+    .prop{font-size:11.5px}
+    .flow-top,.flow-return,.flow-out{display:none}
+  }
+
+  /* ---------- Loop module ---------- */
+  .loop-shell{border:1px solid var(--line);background:var(--panel);display:flex;min-width:0}
+  .loop-rail{
+    flex:0 0 118px;border-right:1px solid var(--line);background:var(--panel-2);
+    padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;
+  }
+  .loop-rail svg{color:var(--accent)}
+  .rail-text{font-size:11.5px;line-height:1.5;letter-spacing:.04em;color:var(--text);font-weight:600}
+  .rail-text span{display:block;color:var(--muted);font-weight:400}
+  .loop-main{flex:1;min-width:0;padding:12px}
+  .urca{border:1px solid var(--line);background:var(--panel-2)}
+  .urca-head{
+    padding:8px 11px;border-bottom:1px solid var(--line-soft);
+    font-size:12px;letter-spacing:.06em;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  }
+  .urca-head svg{color:var(--muted);flex:none}
+  .shape-row{
+    display:flex;align-items:center;gap:10px;padding:10px 11px;border-bottom:1px solid var(--line-soft);
+  }
+  .shape-glyph{width:22px;height:22px;border:2px solid var(--text);flex:none}
+  .shape-name{font-weight:700;letter-spacing:.08em;font-size:13px}
+  .shape-dims{color:var(--muted);font-size:12px}
+  .urca-ops{padding:6px 0}
+  .mini-op{display:flex;align-items:center;gap:9px;padding:6px 11px;font-size:12.5px}
+  .mini-op svg{color:var(--muted);flex:none}
+  .mini-op .dots{color:var(--faint)}
+  .urca-foot{
+    border-top:1px solid var(--line);padding:8px 11px;font-size:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;
+  }
+  .urca-foot .k{color:var(--faint);letter-spacing:.05em}
+  .var-chip{border:1px solid var(--chip-line);background:var(--chip-bg);padding:3px 8px;font-weight:700}
+  .seq-block{margin-top:12px;border:1px solid var(--line-soft);background:var(--panel)}
+  .seq-title{padding:9px 11px;font-weight:700;font-size:13px;border-bottom:1px solid var(--line-soft);display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+  .seq-title .hint{font-weight:400;color:var(--muted);font-size:11.5px}
+  @media (max-width:560px){
+    .loop-shell{flex-direction:column}
+    .loop-rail{flex:none;flex-direction:row;justify-content:flex-start;text-align:left;border-right:0;border-bottom:1px solid var(--line);padding:10px 12px}
+    .rail-text span{display:inline}
+  }
+
+  /* ---------- Operations ---------- */
+  .ops{border:1px solid var(--line);background:var(--panel)}
+  .op-row{
+    display:flex;align-items:center;gap:12px;padding:11px 13px;flex-wrap:wrap;
+  }
+  .op-row + .op-row{border-top:1px solid var(--line-soft)}
+  .op-icon{
+    width:36px;height:36px;flex:none;display:grid;place-items:center;
+    border:1px solid var(--line);background:var(--panel-2);color:var(--text);
+  }
+  .op-name{font-weight:700;letter-spacing:.05em;font-size:13.5px}
+  .op-params{display:flex;gap:6px;flex-wrap:wrap;margin-left:2px}
+  .arg{
+    display:inline-flex;align-items:center;gap:8px;
+    border:1px solid var(--chip-line);background:var(--chip-bg);padding:5px 9px;color:var(--text);
+  }
+  .arg svg{color:var(--accent);flex:none}
+  .arg-tx{display:flex;flex-direction:column}
+  .arg .av{font-weight:700;font-size:12.5px;line-height:1.2}
+  .arg .an{font-size:9.5px;letter-spacing:.12em;color:var(--faint);line-height:1.2}
+  .op-note{width:100%;margin-left:48px;font-size:11.5px;color:var(--faint);margin-top:-4px}
+  @media (max-width:560px){ .op-note{margin-left:0} }
+
+  /* ---------- Result ---------- */
+  .result{border:1px solid var(--line);background:#0b0d0f}
+  .result-head{
+    display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;
+    padding:8px 12px;border-bottom:1px solid var(--line-soft);background:var(--panel);
+    font-size:11.5px;color:var(--muted);letter-spacing:.05em;text-transform:uppercase;
+  }
+  .result-head b{color:var(--text)}
+  .canvas-wrap{padding:10px}
+  #fanCanvas{width:100%;height:auto;display:block;background:#0b0d0f}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;padding:0 12px 11px;font-size:11.5px;color:var(--muted)}
+  .legend i{display:inline-block;width:9px;height:9px;margin-right:5px;vertical-align:0}
+
+  /* ---------- Stored XML ---------- */
+  .stored{display:none}
+  body[data-view="stored"] .rendered{display:none}
+  body[data-view="stored"] .stored{display:block}
+  .xml-shell{border:1px solid var(--line);background:#0d0f11}
+  .xml-head{padding:8px 12px;border-bottom:1px solid var(--line-soft);background:var(--panel);font-size:11.5px;color:var(--muted);letter-spacing:.05em;text-transform:uppercase;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  pre.xml{
+    margin:0;padding:16px;overflow-x:auto;font-size:12.5px;line-height:1.65;color:var(--xml-text);
+    white-space:pre;
+  }
+  pre.xml .t{color:var(--xml-tag)}
+  pre.xml .a{color:var(--xml-attr)}
+  pre.xml .s{color:var(--xml-val)}
+  pre.xml .c{color:#5f676f;font-style:italic}
+  @media (max-width:560px){ pre.xml{font-size:11.5px;padding:12px} .doc-title{font-size:19px} }
+</style>
+</head>
+<body data-view="rendered">
+<div class="wrap">
+
+  <div class="topbar">
+    <span class="topbar-label">FMScript document</span>
+    <div class="toggle" role="group" aria-label="Document view">
+      <button type="button" id="btnRendered" aria-pressed="true">Rendered</button>
+      <button type="button" id="btnStored" aria-pressed="false">Stored (XML)</button>
+    </div>
+  </div>
+
+  <!-- ============ RENDERED VIEW ============ -->
+  <div class="rendered">
+
+    <header class="doc-head">
+      <div class="doc-title"><small>Script</small>Cursor Fan</div>
+      <div class="head-meta">
+        <div class="meta-block">
+          <span class="chip"><span class="k">mode:</span><span class="v">selectedShape</span></span>
+        </div>
+        <div class="meta-block">
+          <span class="chip"><span class="k">mode:</span><span class="v">controlApp</span></span>
+          <span class="chip-note">drives the app through its Event messages — used by users and AI agents</span>
+        </div>
+        <div class="meta-block">
+          <span class="chip"><span class="k">anchor:</span><span class="v">selection anchor point</span></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- SECTION 1 : logic flow -->
+    <section aria-label="Logic flow">
+      <p class="sec-label plain">LOGIC FLOW</p>
+      <div class="if-shell">
+        <div class="logic-config">
+          <span class="lc-label">MATCH</span>
+          <div class="seg" role="group" aria-label="Logic flow match mode">
+            <button type="button" id="segFirst" aria-pressed="true">FIRST MATCH</button>
+            <button type="button" id="segAll" aria-pressed="false">ALL MATCHES</button>
+          </div>
+          <button type="button" class="add-branch"><span class="plus" aria-hidden="true">+</span>ADD BRANCH</button>
+        </div>
+        <div class="flow-top" aria-hidden="true">
+          <span class="flow-tag" style="left:2px">IN</span>
+          <div class="flow-line"></div>
+          <span class="flow-arr" style="left:20.15%;top:50%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 9l7 7 7-7"/></svg></span>
+          <span class="flow-arr" style="left:40.3%;top:50%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 5l7 7-7 7"/></svg></span>
+          <span class="flow-arr" style="left:55.2%;top:50%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 9l7 7 7-7"/></svg></span>
+          <span class="flow-arr" style="left:70.15%;top:50%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 5l7 7-7 7"/></svg></span>
+          <span class="flow-arr" style="left:85.07%;top:50%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 9l7 7 7-7"/></svg></span>
+        </div>
+        <div class="if-grid">
+          <div class="branch">
+            <div class="cond">
+              <span class="prop"><span class="f">ƒ.</span> angleOfCursorLine</span>
+              <svg class="dial" width="92" height="57" viewBox="0 0 100 62" aria-hidden="true">
+                <path d="M50 52 L31 19.1 A38 38 0 0 1 69 19.1 Z" fill="#d8cf4a"/>
+                <path d="M12 52 A38 38 0 0 1 88 52" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <path d="M8 52h84M12 52v-5M50 14v5M88 52v-5" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <text x="23" y="13" text-anchor="middle" font-size="9" font-weight="700" fill="#191b1d">60</text>
+                <text x="77" y="13" text-anchor="middle" font-size="9" font-weight="700" fill="#191b1d">120</text>
+              </svg>
+              <span class="turn"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 9l7 7 7-7"/></svg></span>
+            </div>
+            <div class="branch-body">
+              <div class="body-op">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 12L17.7 6.3"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <span class="body-name">RADIUS</span>
+                <span class="body-arg"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 4h7v6h6v6h3"/><path d="M17 14l3 3 3-3" fill="none"/></svg>−1 STEP</span>
+              </div>
+              <div class="body-op unit-ref">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                <span class="body-name">UNIT-1</span>
+                <span class="unit-tag">RUN</span>
+              </div>
+            </div>
+          </div>
+          <div class="branch">
+            <div class="cond">
+              <span class="prop"><span class="f">ƒ.</span> angleOfCursorLine</span>
+              <svg class="dial" width="92" height="57" viewBox="0 0 100 62" aria-hidden="true">
+                <path d="M50 52 L14.3 39 A38 38 0 0 1 88 52 Z" fill="#d8cf4a"/>
+                <path d="M12 52 A38 38 0 0 1 88 52" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <path d="M8 52h84M12 52v-5M50 14v5M88 52v-5" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <text x="10" y="31" text-anchor="middle" font-size="9" font-weight="700" fill="#191b1d">20</text>
+              </svg>
+              <span class="turn"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 9l7 7 7-7"/></svg></span>
+            </div>
+            <div class="branch-body">
+              <div class="body-op">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 12L17.7 6.3"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <span class="body-name">RADIUS</span>
+                <span class="body-arg"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 4h7v6h6v6h3"/><path d="M17 14l3 3 3-3" fill="none"/></svg>−1 STEP</span>
+              </div>
+              <div class="body-op unit-ref">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                <span class="body-name">UNIT-2</span>
+                <span class="unit-tag">RUN</span>
+              </div>
+            </div>
+          </div>
+          <div class="branch c3">
+            <div class="cond">
+              <span class="prop"><span class="f">ƒ.</span> angleOfCursorLine</span>
+              <svg class="dial" width="92" height="57" viewBox="0 0 100 62" aria-hidden="true">
+                <path d="M50 52 L12.6 45.4 A38 38 0 0 1 88 52 Z" fill="#d8cf4a"/>
+                <path d="M12 52 A38 38 0 0 1 88 52" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <path d="M8 52h84M12 52v-5M50 14v5M88 52v-5" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <text x="9" y="37" text-anchor="middle" font-size="9" font-weight="700" fill="#191b1d">10</text>
+              </svg>
+              <span class="turn"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 9l7 7 7-7"/></svg></span>
+            </div>
+            <div class="branch-body">
+              <div class="body-op">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 12L17.7 6.3"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <span class="body-name">RADIUS</span>
+                <span class="body-arg"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 4h7v6h6v6h3"/><path d="M17 14l3 3 3-3" fill="none"/></svg>−1 STEP</span>
+              </div>
+              <div class="body-op unit-ref">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                <span class="body-name">UNIT-3</span>
+                <span class="unit-tag">RUN</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="flow-return" aria-hidden="true">
+          <div class="flow-line"></div>
+          <span class="flow-arr" style="left:calc(100% - 7px);top:3px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 9l7 7 7-7"/></svg></span>
+          <span class="flow-arr" style="left:20.15%;top:50%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M15 5l-7 7 7 7"/></svg></span>
+          <span class="flow-arr" style="left:20.15%;top:82%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 9l7 7 7-7"/></svg></span>
+        </div>
+        <div class="if-grid">
+          <div class="branch">
+            <div class="cond">
+              <span class="prop"><span class="f">ƒ.</span> angleOfCursorLine</span>
+              <svg class="dial" width="92" height="57" viewBox="0 0 100 62" aria-hidden="true">
+                <path d="M50 52 L12.1 48.7 A38 38 0 0 1 88 52 Z" fill="#d8cf4a"/>
+                <path d="M12 52 A38 38 0 0 1 88 52" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <path d="M8 52h84M12 52v-5M50 14v5M88 52v-5" fill="none" stroke="#191b1d" stroke-width="1.4"/>
+                <text x="8" y="40" text-anchor="middle" font-size="9" font-weight="700" fill="#191b1d">5</text>
+              </svg>
+              <span class="turn"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 9l7 7 7-7"/></svg></span>
+            </div>
+            <div class="branch-body">
+              <div class="body-op">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 12L17.7 6.3"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+                <span class="body-name">RADIUS</span>
+                <span class="body-arg"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 4h7v6h6v6h3"/><path d="M17 14l3 3 3-3" fill="none"/></svg>−1 STEP</span>
+              </div>
+              <div class="body-op unit-ref">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+                <span class="body-name">UNIT-4</span>
+                <span class="unit-tag">RUN</span>
+              </div>
+            </div>
+          </div>
+          <div class="if-empty" aria-hidden="true"></div>
+          <div class="add-tile" aria-hidden="true"><span class="plus">+</span>ADD BRANCH</div>
+        </div>
+        <div class="flow-out" aria-hidden="true">
+          <span class="flow-arr" style="left:20.15%;top:45%"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 9l7 7 7-7"/></svg></span>
+          <span class="flow-tag" style="left:calc(20.15% + 16px)">NO MATCH — FALLS OUT</span>
+        </div>
+        <div class="if-foot" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <!-- SECTION 2 : loop module -->
+    <section aria-label="Loop module">
+      <p class="sec-label">Loop</p>
+      <div class="loop-shell">
+        <div class="loop-rail">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v4h-4" stroke-linecap="square"/>
+          </svg>
+          <div class="rail-text">2X, <span>INDEX 0,</span> <span>END 10:</span></div>
+        </div>
+        <div class="loop-main">
+          <div class="urca">
+            <div class="urca-head">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+              UNIT_OF_REPETITION_CODE_AREA:
+            </div>
+            <div class="shape-row">
+              <span class="shape-glyph" aria-hidden="true"></span>
+              <span class="shape-name">SQUARE</span>
+              <span class="shape-dims">selectedShape</span>
+            </div>
+            <div class="urca-ops">
+              <div class="mini-op">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v4h-4"/></svg>
+                <span>ROTATEAROUND <span class="dots">…</span></span>
+              </div>
+              <div class="mini-op"><span class="dots" style="margin-left:25px">…</span></div>
+              <div class="mini-op"><span class="dots" style="margin-left:25px">…</span></div>
+            </div>
+            <div class="urca-foot"><span class="k">PRODUCES OBJ VAR:</span><span class="var-chip">URCA-1</span></div>
+          </div>
+
+          <div class="seq-block">
+            <div class="seq-title">URCA-1: <span class="hint">command sequence for the produced object</span></div>
+            <div class="mini-op" style="padding:9px 11px">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="5" y="5" width="14" height="14"/><path d="M12 2v4M9.5 4 12 6.5 14.5 4"/></svg>
+              <span style="font-weight:700;letter-spacing:.04em">STAMP-IN-PLACE</span>
+            </div>
+            <div class="mini-op" style="padding:9px 11px;border-top:1px solid var(--line-soft)">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 3v4h-4"/></svg>
+              <span style="font-weight:700;letter-spacing:.04em">ROTATEAROUND <span class="dots">…</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3 : operations -->
+    <section aria-label="Operations">
+      <p class="sec-label">Operations</p>
+      <div class="ops">
+
+        <div class="op-row">
+          <span class="op-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2-4.9"/><path d="M19 3v4h-4"/><rect x="9.5" y="9.5" width="5" height="5"/></svg></span>
+          <span class="op-name">ROTATIONAROUND-AND-STAMP</span>
+          <span class="op-params">
+            <span class="arg">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 19h16M4 19L17 11.5"/><path d="M13 19a9 9 0 0 0-1.2-4.5"/><circle cx="4" cy="19" r="1.4" fill="currentColor" stroke="none"/></svg>
+              <span class="arg-tx"><span class="av">30DEG</span><span class="an">ANGLE</span></span>
+            </span>
+            <span class="arg">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 5v5M8 5v5M12 5v5M16 5v5M20 5v5M4 14v5M8 14v5M12 14v5M16 14v5M20 14v5"/></svg>
+              <span class="arg-tx"><span class="av">10X</span><span class="an">REPEAT</span></span>
+            </span>
+            <span class="arg">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 12L17.7 6.3"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+              <span class="arg-tx"><span class="av">200PX</span><span class="an">RADIUS</span></span>
+            </span>
+          </span>
+        </div>
+
+        <div class="op-row">
+          <span class="op-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="7" y="7" width="10" height="10"/><path d="M7 7 3 3M7 7h4M7 7v4M17 17l4 4M17 17h-4M17 17v-4"/></svg></span>
+          <span class="op-name">SCALE 200%</span>
+          <span class="op-note">stored as: scale token · 200</span>
+        </div>
+
+        <div class="op-row">
+          <span class="op-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v18" stroke-dasharray="2.5 2.5"/><path d="M9 7 4 12l5 5z"/><path d="M15 7l5 5-5 5z"/></svg></span>
+          <span class="op-name">MIRROR-STAMP</span>
+        </div>
+
+        <div class="op-row">
+          <span class="op-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="8" width="11" height="11"/><path d="M17 4h4v4M21 4l-6.5 6.5"/></svg></span>
+          <span class="op-name">TRANSLATE-STAMP</span>
+          <span class="op-params">
+            <span class="arg">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 5h11M13 2.5 16.5 5 13 7.5"/><path d="M4 16h16M4 12v8M20 12v8M8 12.5 4 16l4 3.5M16 12.5 20 16l-4 3.5"/></svg>
+              <span class="arg-tx"><span class="av">widthOfBounds</span><span class="an">WIDTH · RIGHT</span></span>
+            </span>
+          </span>
+        </div>
+
+        <div class="op-row">
+          <span class="op-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="1.6"/><circle cx="12" cy="5" r="1.6"/><circle cx="19" cy="5" r="1.6"/><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/><circle cx="5" cy="19" r="1.6"/><circle cx="12" cy="19" r="1.6"/><circle cx="19" cy="19" r="1.6"/></svg></span>
+          <span class="op-name">GRID STAMP</span>
+        </div>
+
+        <div class="op-row">
+          <span class="op-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="5" y="9" width="14" height="11"/><path d="M12 2v5M9 5l3 3 3-3"/></svg></span>
+          <span class="op-name">STAMP-IN-PLACE</span>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- SECTION 4 : result -->
+    <section aria-label="Result">
+      <p class="sec-label">Result</p>
+      <div class="result">
+        <div class="result-head"><span><b>URCA-1</b> &nbsp;·&nbsp; rotationaround-and-stamp</span><span>12 stamps · 30° steps</span></div>
+        <div class="canvas-wrap">
+          <svg id="fanCanvas" viewBox="0 0 640 420" role="img" aria-label="A square stamped twelve times around a centre anchor, rotating thirty degrees each time and stepping inward, forming a spiral fan"></svg>
+        </div>
+        <div class="legend">
+          <span><i style="background:#c9b458"></i>anchor point</span>
+          <span><i style="background:#e8eaec"></i>stamp 1 — outermost</span>
+          <span><i style="background:#5f87a8"></i>later stamps — radius steps down per branch</span>
+        </div>
+      </div>
+    </section>
+
+  </div><!-- /rendered -->
+
+  <!-- ============ STORED VIEW ============ -->
+  <div class="stored" aria-label="Stored XML">
+    <div class="xml-shell">
+      <div class="xml-head"><span>Cursor Fan — stored form</span><span>XML</span></div>
+<pre class="xml"><span class="c">&lt;!-- FMScript · stored form. Rendering expands tokens and
+     lays properties out as tables; the file holds neither. --&gt;</span>
+<span class="t">&lt;script</span> <span class="a">name</span>=<span class="s">"Cursor Fan"</span> <span class="a">anchor</span>=<span class="s">"selection"</span><span class="t">&gt;</span>
+  <span class="t">&lt;modes&gt;</span>
+    <span class="t">&lt;mode&gt;</span>selectedShape<span class="t">&lt;/mode&gt;</span>
+    <span class="t">&lt;mode</span> <span class="a">via</span>=<span class="s">"event"</span><span class="t">&gt;</span>controlApp<span class="t">&lt;/mode&gt;</span>
+  <span class="t">&lt;/modes&gt;</span>
+
+  <span class="t">&lt;logic-flow</span> <span class="a">match</span>=<span class="s">"first"</span><span class="t">&gt;</span>
+    <span class="t">&lt;branch</span> <span class="a">cond</span>=<span class="s">"ƒ.angleOfCursorLine &gt; 60 &amp;&amp; ƒ.angleOfCursorLine &lt; 120"</span><span class="t">&gt;</span>
+      <span class="t">&lt;step</span> <span class="a">target</span>=<span class="s">"radius"</span> <span class="a">by</span>=<span class="s">"-1"</span><span class="t">/&gt;</span>
+      <span class="t">&lt;run</span> <span class="a">unit</span>=<span class="s">"UNIT-1"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;/branch&gt;</span>
+    <span class="t">&lt;branch</span> <span class="a">cond</span>=<span class="s">"ƒ.angleOfCursorLine &gt; 20"</span><span class="t">&gt;</span>
+      <span class="t">&lt;step</span> <span class="a">target</span>=<span class="s">"radius"</span> <span class="a">by</span>=<span class="s">"-1"</span><span class="t">/&gt;</span>
+      <span class="t">&lt;run</span> <span class="a">unit</span>=<span class="s">"UNIT-2"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;/branch&gt;</span>
+    <span class="t">&lt;branch</span> <span class="a">cond</span>=<span class="s">"ƒ.angleOfCursorLine &gt; 10"</span><span class="t">&gt;</span>
+      <span class="t">&lt;step</span> <span class="a">target</span>=<span class="s">"radius"</span> <span class="a">by</span>=<span class="s">"-1"</span><span class="t">/&gt;</span>
+      <span class="t">&lt;run</span> <span class="a">unit</span>=<span class="s">"UNIT-3"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;/branch&gt;</span>
+    <span class="t">&lt;branch</span> <span class="a">cond</span>=<span class="s">"ƒ.angleOfCursorLine &gt; 5"</span><span class="t">&gt;</span>
+      <span class="t">&lt;step</span> <span class="a">target</span>=<span class="s">"radius"</span> <span class="a">by</span>=<span class="s">"-1"</span><span class="t">/&gt;</span>
+      <span class="t">&lt;run</span> <span class="a">unit</span>=<span class="s">"UNIT-4"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;/branch&gt;</span>
+  <span class="t">&lt;/logic-flow&gt;</span>
+
+  <span class="t">&lt;loop</span> <span class="a">count</span>=<span class="s">"2"</span> <span class="a">index</span>=<span class="s">"0"</span> <span class="a">end</span>=<span class="s">"10"</span><span class="t">&gt;</span>
+    <span class="t">&lt;urca</span> <span class="a">produces</span>=<span class="s">"URCA-1"</span><span class="t">&gt;</span>
+      <span class="t">&lt;shape</span> <span class="a">ref</span>=<span class="s">"selectedShape"</span><span class="t">&gt;</span>SQUARE<span class="t">&lt;/shape&gt;</span>
+      <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"rotateAround"</span> <span class="a">anchor</span>=<span class="s">"selection"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;/urca&gt;</span>
+    <span class="t">&lt;seq</span> <span class="a">target</span>=<span class="s">"URCA-1"</span><span class="t">&gt;</span>
+      <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"stampInPlace"</span><span class="t">/&gt;</span>
+      <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"rotateAround"</span> <span class="a">anchor</span>=<span class="s">"selection"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;/seq&gt;</span>
+  <span class="t">&lt;/loop&gt;</span>
+
+  <span class="t">&lt;ops&gt;</span>
+    <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"rotationAroundAndStamp"</span>
+        <span class="a">deg</span>=<span class="s">"30"</span> <span class="a">times</span>=<span class="s">"10"</span> <span class="a">radius</span>=<span class="s">"200px"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"scale"</span> <span class="a">v</span>=<span class="s">"200"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"mirrorStamp"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"translateStamp"</span>
+        <span class="a">by</span>=<span class="s">"widthOfBounds"</span> <span class="a">dir</span>=<span class="s">"right"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"gridStamp"</span><span class="t">/&gt;</span>
+    <span class="t">&lt;op</span> <span class="a">name</span>=<span class="s">"stampInPlace"</span><span class="t">/&gt;</span>
+  <span class="t">&lt;/ops&gt;</span>
+<span class="t">&lt;/script&gt;</span></pre>
+    </div>
+  </div>
+
+</div>
+
+<script>
+(function(){
+  // ---- Toggle ----
+  var btnR = document.getElementById('btnRendered');
+  var btnS = document.getElementById('btnStored');
+  function setView(v){
+    document.body.setAttribute('data-view', v);
+    btnR.setAttribute('aria-pressed', v === 'rendered' ? 'true' : 'false');
+    btnS.setAttribute('aria-pressed', v === 'stored' ? 'true' : 'false');
+    window.scrollTo(0,0);
+  }
+  btnR.addEventListener('click', function(){ setView('rendered'); });
+  btnS.addEventListener('click', function(){ setView('stored'); });
+
+  // ---- Logic flow match mode (configuration strip) ----
+  var segFirst = document.getElementById('segFirst');
+  var segAll = document.getElementById('segAll');
+  function setMatch(first){
+    segFirst.setAttribute('aria-pressed', first ? 'true' : 'false');
+    segAll.setAttribute('aria-pressed', first ? 'false' : 'true');
+  }
+  segFirst.addEventListener('click', function(){ setMatch(true); });
+  segAll.addEventListener('click', function(){ setMatch(false); });
+
+  // ---- Result fan: 12 stamps, 30° steps, radius shrinking per the branches ----
+  var svg = document.getElementById('fanCanvas');
+  var NS = 'http://www.w3.org/2000/svg';
+  function el(name, attrs){
+    var n = document.createElementNS(NS, name);
+    for (var k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+  var cx = 320, cy = 210;
+
+  // guide rings
+  [168, 132, 96, 60].forEach(function(r){
+    svg.appendChild(el('circle', {cx:cx, cy:cy, r:r, fill:'none', stroke:'#23272c', 'stroke-width':1}));
+  });
+  // radial spokes every 30°
+  for (var s = 0; s < 12; s++){
+    var a = s * 30 * Math.PI / 180;
+    svg.appendChild(el('line', {
+      x1: cx, y1: cy,
+      x2: (cx + 178 * Math.cos(a)).toFixed(1),
+      y2: (cy + 178 * Math.sin(a)).toFixed(1),
+      stroke:'#1b1e22', 'stroke-width':1
+    }));
+  }
+
+  var STAMPS = 12, STEP = 30, R0 = 168, SHRINK = 9, SIZE0 = 46, SIZESHRINK = 2.4;
+  for (var i = 0; i < STAMPS; i++){
+    var ang = (-90 + i * STEP) * Math.PI / 180;   // start at top
+    var r = R0 - i * SHRINK;                       // radius steps down each branch pass
+    var x = cx + r * Math.cos(ang);
+    var y = cy + r * Math.sin(ang);
+    var size = SIZE0 - i * SIZESHRINK;
+    var rot = i * STEP;                            // square itself turns with the stamp
+    var t = i / (STAMPS - 1);
+    // interpolate stroke colour: light -> steel blue as radius shrinks
+    var cr = Math.round(232 + (95 - 232) * t);
+    var cg = Math.round(234 + (135 - 234) * t);
+    var cb = Math.round(236 + (168 - 236) * t);
+    var g = el('g', { transform: 'translate(' + x.toFixed(1) + ' ' + y.toFixed(1) + ') rotate(' + rot + ')' });
+    g.appendChild(el('rect', {
+      x: -size/2, y: -size/2, width: size, height: size,
+      fill: 'rgba(255,255,255,' + (0.03 + 0.05 * t).toFixed(3) + ')',
+      stroke: 'rgb(' + cr + ',' + cg + ',' + cb + ')',
+      'stroke-width': i === 0 ? 2 : 1.4
+    }));
+    // corner dot marking the stamp's leading corner
+    g.appendChild(el('circle', {cx: size/2, cy: -size/2, r: 2.2, fill: 'rgb(' + cr + ',' + cg + ',' + cb + ')'}));
+    svg.appendChild(g);
+    // index label
+    var lab = el('text', {
+      x: (cx + (r + 26) * Math.cos(ang)).toFixed(1),
+      y: (cy + (r + 26) * Math.sin(ang) + 3.5).toFixed(1),
+      'text-anchor': 'middle', 'font-size': 10, fill: '#6f767e',
+      'font-family': 'inherit'
+    });
+    lab.textContent = String(i + 1);
+    svg.appendChild(lab);
+  }
+
+  // spiral path through stamp centres
+  var d = '';
+  for (var j = 0; j < STAMPS; j++){
+    var aj = (-90 + j * STEP) * Math.PI / 180;
+    var rj = R0 - j * SHRINK;
+    d += (j === 0 ? 'M' : 'L') + (cx + rj * Math.cos(aj)).toFixed(1) + ' ' + (cy + rj * Math.sin(aj)).toFixed(1) + ' ';
+  }
+  var path = el('path', { d: d, fill: 'none', stroke: '#3a3f45', 'stroke-width': 1, 'stroke-dasharray': '3 4' });
+  svg.insertBefore(path, svg.children[8]);
+
+  // anchor point
+  svg.appendChild(el('circle', {cx:cx, cy:cy, r:13, fill:'none', stroke:'#c9b458', 'stroke-width':1}));
+  svg.appendChild(el('line', {x1:cx-18, y1:cy, x2:cx+18, y2:cy, stroke:'#c9b458', 'stroke-width':1}));
+  svg.appendChild(el('line', {x1:cx, y1:cy-18, x2:cx, y2:cy+18, stroke:'#c9b458', 'stroke-width':1}));
+  svg.appendChild(el('circle', {cx:cx, cy:cy, r:3, fill:'#c9b458'}));
+  var at = el('text', {x: cx+22, y: cy-8, 'font-size':10.5, fill:'#c9b458', 'font-family':'inherit'});
+  at.textContent = 'anchor';
+  svg.appendChild(at);
+})();
+</script>
+</body>
+</html>
