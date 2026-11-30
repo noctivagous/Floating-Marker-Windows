@@ -59,12 +59,19 @@ with two drawers open over a 28px canvas band.
 
 ## 2. The Windows app (MAUI)
 
-The app's equivalent is the UIA box-assertion harness used since
-pass 3: `fm-layout-assert.ps1` drives the running app and asserts
-control rectangles and relations (same-line label/control deltas,
-drawer positions, square/panel geometry) through UI Automation.
-Same discipline, different surface: relations over measured rects,
-run per pass, with the numbers reported alongside any layout claim.
+The app's equivalent is the UIA box-assertion harness:
+`fm-state-matrix.ps1` (in this folder) launches the app and walks
+the whole arrangement state matrix — launch defaults, the three
+interior drawers, the edge-square rail + section panel, the
+keyboard's interior/exterior placements, and the custom window
+chrome — asserting control rectangles and relations through UI
+Automation and Win32 window rects. It supersedes the pass-3
+`fm-layout-assert.ps1`, which was not preserved. The matrix
+refuses to drive input when it cannot hold the foreground (exit
+2): on a shared desktop it must never send keys or clicks into
+another app's windows. Same discipline, different surface:
+relations over measured rects, run per pass, with the numbers
+reported alongside any layout claim.
 
 ## Rule of thumb
 
