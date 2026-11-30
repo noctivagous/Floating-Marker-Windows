@@ -193,15 +193,22 @@ public sealed class MarkerSettings : INotifyPropertyChanged
         set => Set(ref _appliesToEntireStroke, value);
     }
 
-    // ---- Tip crosshair (pass 8) ----
-    // The drawn tip IS the cursor in the hide-and-draw regime
-    // (pass 8, user decision); a crosshair is overlaid on the tip,
-    // centred on its centre, to mark the exact deposit point. The
-    // user asked for the overlay and noted they may hide it in
-    // future, so it is a real setting, default ON, with a Switch
-    // in the Marker Settings strip ("Tip crosshair"). It lives in
-    // MarkerSettings because it is a property of the tip/cursor
-    // presentation, like the tip's shape, size and azimuth.
+    // ---- Tip crosshair (pass 8; pass 9: an OS cursor) ----
+    // The drawn tip IS the cursor body in the hide-and-draw
+    // regime (pass 8, user decision); a crosshair marks the exact
+    // deposit point at its centre. Since pass 9 the crosshair is
+    // a real OS cursor (a resource in CursorResources.dll,
+    // managed by CursorManager) rendered over the drawn tip at
+    // the physical pointer; this setting selects it: ON applies
+    // the Crosshair cursor over the canvas, OFF applies the
+    // transparent Blank. A canvas-drawn crosshair of the same
+    // glyph remains for keyboard steering away from the pointer.
+    // The user asked for the overlay and noted they may hide it
+    // in future, so it is a real setting, default ON, with a
+    // Switch in the Marker Settings strip ("Tip crosshair"). It
+    // lives in MarkerSettings because it is a property of the
+    // tip/cursor presentation, like the tip's shape, size and
+    // azimuth.
     private bool _showCrosshair = true;
 
     public bool ShowCrosshair

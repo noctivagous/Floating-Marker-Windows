@@ -9,3 +9,6 @@ obj/
 
 # OS-generated files
 .DS_Store
+
+# rc.exe intermediate from Cursors/build-cursors.ps1
+Cursors/*.res

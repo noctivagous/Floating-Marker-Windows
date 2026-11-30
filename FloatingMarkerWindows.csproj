@@ -72,13 +72,17 @@
 	</ItemGroup>
 
 	<ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
-		<!-- Pass 8: resource-only DLL holding one fully transparent
-		     CURSOR resource (id 1), loaded at runtime as the canvas'
-		     framework cursor (InputDesktopResourceCursor) so the
-		     arrow is hidden over the canvas in the hide-and-draw
-		     regime. Built once from blank.cur with rc/link; the
-		     binary is checked in next to this project file. -->
-		<None Include="BlankCursor.dll" CopyToOutputDirectory="PreserveNewest" />
+		<!-- Pass 9 (was BlankCursor.dll in pass 8): resource-only
+		     DLL holding the cursor resources of the cursor
+		     management system — a fully transparent CURSOR (id
+		     101) and the custom crosshair CURSOR (id 102) —
+		     loaded at runtime by CursorManager as framework
+		     cursors (InputDesktopResourceCursor) and applied to
+		     the island's InputPointerSource over the canvas.
+		     Rebuilt from the generated sources in Cursors\ by
+		     Cursors\build-cursors.ps1 (rc/link); the binary is
+		     checked in next to this project file. -->
+		<None Include="CursorResources.dll" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 	<ItemGroup>

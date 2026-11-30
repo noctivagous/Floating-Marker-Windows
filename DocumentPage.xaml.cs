@@ -168,6 +168,32 @@ namespace FloatingMarkerWindows;
 // remains in place but is no longer applied by the poll; the
 // stand-down gating is gone.
 //
+// Ninth pass (2026-11-29, user direction): "if it accepts a
+// transparent image for the cursor then we can give it our own
+// custom crosshair and it would be that which sits on top of
+// the drawn brush tip" — "so then we would have a cursor
+// management system in case we want to customize the cursor."
+// Pass 8's blank proved the island accepts a transparent cursor
+// RESOURCE through the framework, so the crosshair is now such
+// a resource itself (CursorResources.dll, built by the
+// generator in Cursors/): the OS renders it over the canvas at
+// the physical pointer, on top of the drawn brush tip, with no
+// redraw lag, and as a hardware cursor it cannot scale with
+// magnification or tip size. Ownership moves to CursorManager
+// (CursorManager.cs): a named registry — None (framework
+// default), Blank (transparent), Crosshair — one owner of the
+// island slot, with how-to-add-a-cursor written into it. The
+// poll's selection rule: over the canvas, Crosshair when the
+// "Tip crosshair" setting is on, Blank when it is off; off the
+// canvas, the explicit Arrow (leaving the slot null there was
+// measured to leave the current cursor reading hidden over the
+// window's own header band — the manager holds the arrow
+// itself; FmCursor.None remains for "no managed cursor"). The canvas-drawn crosshair remains for
+// exactly one case: the document cursor keyboard-steered away
+// from the pointer (or the pointer off the canvas), where no OS
+// crosshair marks the acting point — exactly one crosshair
+// marks the acting point at any time.
+//
 // Arc by three points (fifth pass): FM's key is 6 ("Arc By Three
 // Points": pressed at three locations — start, through, end;
 // LineWorkInteractionEntity.arcByThreePointsKeyPress). In this port's
@@ -1835,7 +1861,7 @@ public partial class DocumentPage : ContentPage
         try
         {
 #if WINDOWS
-            TryInstallProtectedCursor();
+            TryInstallCursorManager();
 #endif
             if (_bridgePointer?.BridgeHwnd is not { } bridge ||
                 bridge == IntPtr.Zero)
@@ -1871,37 +1897,45 @@ public partial class DocumentPage : ContentPage
                     _pointerOverCanvas = true;
                     InvalidateCanvas();
                 }
-                // Pass 8: no SetCursor here any more. The arrow is
-                // hidden by the framework's own ProtectedCursor on
-                // the canvas element (TryInstallProtectedCursor)
-                // and the drawn tip is the cursor; application
-                // SetCursor was measured in pass 7 not to hold in
-                // this island, so the poll no longer fights it.
-                // Hide-and-draw application (pass 8): the island's
-                // pointer-source cursor is window-wide, so the
-                // blank is applied exactly while the poll's canvas
-                // gate passes and restored (null = framework
-                // default) when it stops passing — drawers, rulers,
-                // the titlebar band and other windows keep the
-                // arrow. Applied on entry and RE-ASSERTED every 30
-                // ticks while over: the harness caught a case where
+                // Cursor application (pass 9): the CursorManager
+                // owns the island's cursor slot; the poll is its
+                // selection rule. Over the canvas the managed
+                // cursor is the CROSSHAIR resource when the "Tip
+                // crosshair" setting is on (the OS renders it over
+                // the drawn brush tip) and the BLANK resource when
+                // it is off (hide-and-draw, pass 8). The island
+                // cursor is window-wide, so this canvas gate is
+                // what scopes it — drawers, rulers, the titlebar
+                // band and other windows keep the arrow (restored
+                // in the off-canvas branch). Set on transitions;
+                // RE-ASSERTED every 30 ticks in the sampler below:
                 // an island-level event (the Save picker closing /
-                // the magnification flyout) reset the island cursor
-                // mid-session and a transition-only application
-                // never restored the blank — the same framework
-                // re-assertion behaviour pass 7 measured against
-                // SetCursor. Logged on transitions.
-                if (_islandPointerSource is not null &&
-                    _blankCursor is not null &&
-                    (!_islandCursorBlank || _cursorSampleTick % 30 == 0))
+                // the magnification flyout) was measured in pass 8
+                // resetting the island cursor mid-session, and a
+                // transition-only application never restored it.
+                if (_cursorManager is not null)
                 {
-                    _islandPointerSource.Cursor = _blankCursor;
-                    if (!_islandCursorBlank)
-                    {
-                        _islandCursorBlank = true;
-                        CanvasTipCursor.Log(
-                            "island cursor -> blank (pointer over canvas)");
-                    }
+                    _cursorManager.Set(
+                        MarkerSettings.Current.ShowCrosshair
+                            ? FmCursor.Crosshair
+                            : FmCursor.Blank);
+                }
+                // The no-double rule (pass 9), recomputed every
+                // tick: the OS crosshair marks the acting point
+                // when the manager's cursor is the Crosshair and
+                // the document cursor sits on the pointer's point
+                // (within 2 screen px). Keyboard steering moves
+                // the document cursor off the pointer — the flag
+                // drops and the canvas draws its crosshair at the
+                // document cursor instead (see DrawCanvas).
+                var onPoint =
+                    _cursorManager?.Current == FmCursor.Crosshair &&
+                    Math.Abs(doc.X - _cursor.X) * _magnification <= 2 &&
+                    Math.Abs(doc.Y - _cursor.Y) * _magnification <= 2;
+                if (onPoint != _osCrosshairOnPoint)
+                {
+                    _osCrosshairOnPoint = onPoint;
+                    InvalidateCanvas();
                 }
                 // Verification sampler (throttled, logs on change):
                 // the in-process current-cursor handle while over
@@ -1910,12 +1944,14 @@ public partial class DocumentPage : ContentPage
                 // shared handle (0x10003 on the rig).
                 if (++_cursorSampleTick % 30 == 0)
                 {
+                    _cursorManager?.Reassert();
                     var current = CanvasTipCursor.CurrentCursorHandle();
                     if (current != _lastSampledCursor)
                     {
                         _lastSampledCursor = current;
                         CanvasTipCursor.Log(
-                            $"cursor sample over canvas: current=0x{current.ToInt64():X} " +
+                            $"cursor sample over canvas: managed={_cursorManager?.Current} " +
+                            $"current=0x{current.ToInt64():X} " +
                             $"arrow=0x{CanvasTipCursor.ArrowCursorHandle().ToInt64():X} " +
                             $"isArrow={current == CanvasTipCursor.ArrowCursorHandle()}");
                     }
@@ -1955,36 +1991,38 @@ public partial class DocumentPage : ContentPage
                     _pointerOverCanvas = false;
                     InvalidateCanvas();
                 }
-                // Off the canvas (or this window no longer in
-                // front): restore the island's default cursor so
-                // the arrow returns over drawers, rulers, the
-                // titlebar band and everywhere else. The periodic
-                // clause also clears a blank that an island-level
-                // event re-applied while off the canvas.
-                if (_islandPointerSource is not null &&
-                    (_islandCursorBlank ||
-                     (_cursorSampleTick % 30 == 0 && _blankCursor is not null &&
-                      ReferenceEquals(_islandPointerSource.Cursor, _blankCursor))))
+                if (_osCrosshairOnPoint)
                 {
-                    _islandPointerSource.Cursor = null;
-                    if (_islandCursorBlank)
-                    {
-                        _islandCursorBlank = false;
-                        CanvasTipCursor.Log(
-                            "island cursor -> default (pointer off canvas)");
-                    }
+                    _osCrosshairOnPoint = false;
+                    InvalidateCanvas();
                 }
+                // Off the canvas (or this window no longer in
+                // front): the manager applies the explicit Arrow
+                // so the arrow is present over drawers, rulers,
+                // the titlebar band and everywhere else in this
+                // window. (Pass 9 measurement: restoring null —
+                // FmCursor.None — left the current cursor reading
+                // hidden (0) for seconds over the header band and
+                // flickering through stale handles after movement;
+                // the framework's default substitution is not
+                // prompt on this island.) The sampler below also
+                // re-asserts the Arrow periodically, clearing a
+                // managed cursor an island-level event re-applied
+                // while off the canvas.
+                _cursorManager?.Set(FmCursor.Arrow);
                 // Sampler, off-canvas context: logs on change, so
                 // the harness can read the arrow's return from the
                 // log after parking over the title band/drawers.
                 if (++_cursorSampleTick % 30 == 0)
                 {
+                    _cursorManager?.Reassert();
                     var current = CanvasTipCursor.CurrentCursorHandle();
                     if (current != _lastSampledCursor)
                     {
                         _lastSampledCursor = current;
                         CanvasTipCursor.Log(
-                            $"cursor sample off canvas: current=0x{current.ToInt64():X} " +
+                            $"cursor sample off canvas: managed={_cursorManager?.Current} " +
+                            $"current=0x{current.ToInt64():X} " +
                             $"arrow=0x{CanvasTipCursor.ArrowCursorHandle().ToInt64():X} " +
                             $"isArrow={current == CanvasTipCursor.ArrowCursorHandle()}");
                     }
@@ -2527,6 +2565,11 @@ public partial class DocumentPage : ContentPage
         // Steering: the cursor is wherever the mouse last was (the
         // keyboard moves the same cursor; last-moved input wins).
         _cursor = doc;
+        _pointerDoc = doc;
+#if WINDOWS
+        _osCrosshairOnPoint = _pointerOverCanvas &&
+            _cursorManager?.Current == FmCursor.Crosshair;
+#endif
         if (_mouseDrag == MouseDrag.MoveSelection && inContact)
         {
             var dx = doc.X - _mouseLastDoc.X;
@@ -3283,13 +3326,15 @@ public partial class DocumentPage : ContentPage
         // against SetCursor on every channel), so the arrow is
         // hidden over the canvas by the framework's own cursor
         // mechanism for this island (the ContentIsland's
-        // InputPointerSource.Cursor, driven by the pointer poll;
-        // see TryInstallProtectedCursor) and this
-        // drawn tip IS the cursor. It is therefore drawn ALWAYS —
-        // mouse- or keyboard-steered — at true size (no system
-        // cursor-size cap applies to a drawn tip). The pass 6/7
-        // stand-down (outline hidden while the tip was the OS
-        // cursor) is gone: the OS cursor is never the tip now.
+        // InputPointerSource.Cursor, driven by the pointer poll
+        // and owned by the CursorManager since pass 9; see
+        // TryInstallCursorManager) and this drawn tip IS the
+        // cursor body. It is therefore drawn ALWAYS — mouse- or
+        // keyboard-steered — at true size (no system cursor-size
+        // cap applies to a drawn tip). The pass 6/7 stand-down
+        // (outline hidden while the tip was the OS cursor) is
+        // gone: the OS cursor is never the tip now — since pass 9
+        // it is the crosshair, drawn over this tip by the OS.
         var showTipOutline = true;
         var ms = MarkerSettings.Current;
         var ink = ms.InkColor;
@@ -3335,25 +3380,26 @@ public partial class DocumentPage : ContentPage
 
         // Crosshair (pass 8, user amendments + clarification): an
         // ABSOLUTE SCREEN reference — "the cursor we swap out if
-        // the cursor had an icon". In this hide-and-draw regime
-        // the crosshair IS the cursor glyph: if the OS cursor
-        // could carry a runtime-rendered icon, this crosshair
-        // would be that icon. It is therefore drawn in SURFACE
-        // (screen) space, after the document transform above has
-        // been restored: a constant 12 px arm from centre, 24 px
-        // arm-to-arm, at EVERY magnification (25%–400% alike) and
-        // every tip size (smallest to the 500 pt cap) — it never
-        // scales with zoom, tip width, height or azimuth, and it
-        // does not rotate. Its centre is the exact screen
-        // position of the document cursor (doc point x
-        // magnification in surface pixels), whatever steers it —
-        // mouse or keys. The brush tip outline is drawn around /
-        // under it in document space above. A white halo under a
-        // mid-grey line keeps it legible on white paper and over
-        // dark ink alike. Hideable via the "Tip crosshair" switch
-        // in Marker Settings (MarkerSettings.ShowCrosshair,
-        // default on).
-        if (ms.ShowCrosshair)
+        // the cursor had an icon". Ninth pass: the cursor DOES
+        // carry an icon now — the crosshair is a cursor resource
+        // (CursorResources.dll id 102) that the OS renders at the
+        // physical pointer, on top of the drawn brush tip, when
+        // the CursorManager's selection is Crosshair. This
+        // canvas-drawn crosshair is the SAME glyph (fixed 24 px
+        // arm-to-arm, surface space, white halo under a mid-grey
+        // line, centre on the document cursor) kept for exactly
+        // one case: the acting point is NOT under the OS
+        // crosshair — the document cursor keyboard-steered away
+        // from the pointer, or the pointer off the canvas
+        // entirely. The poll maintains _osCrosshairOnPoint;
+        // while it holds, the OS crosshair already marks this
+        // point and drawing here too would double it. Exactly
+        // one crosshair marks the acting point at any time.
+        // Hideable via the "Tip crosshair" switch in Marker
+        // Settings (MarkerSettings.ShowCrosshair, default on) —
+        // the switch now selects the OS cursor (Crosshair vs
+        // Blank) as well as gating this drawn fallback.
+        if (ms.ShowCrosshair && !_osCrosshairOnPoint)
         {
             const float arm = 12f; // fixed screen px; 24 px span
             var cx = _cursor.X * (float)_magnification;
@@ -3760,6 +3806,17 @@ public partial class DocumentPage : ContentPage
     // in-canvas tip outline stands down.
     private bool _pointerOverCanvas;
 
+    // The document point the physical pointer last steered to
+    // (fed by both pointer channels through OnCanvasMove), and
+    // whether the OS crosshair currently marks the acting point:
+    // pointer over the canvas, the CursorManager's current
+    // cursor is the Crosshair, and the document cursor sits on
+    // the pointer's point. While that holds, the canvas does NOT
+    // draw its own crosshair (pass 9's no-double rule); in every
+    // other case the drawn crosshair marks the document cursor.
+    private SKPoint _pointerDoc;
+    private bool _osCrosshairOnPoint;
+
     // True when the tip is larger than the system cursor size:
     // the OS cursor is then blank (hide) and the canvas draws the
     // tip's true-size outline at the pointer (draw). See
@@ -3767,154 +3824,96 @@ public partial class DocumentPage : ContentPage
     private bool _tipCursorOversize;
 
 #if WINDOWS
-    private bool _protectedCursorHidden;
-    private Microsoft.UI.Input.InputPointerSource? _islandPointerSource;
-    private Microsoft.UI.Input.InputCursor? _blankCursor;
-    private bool _islandCursorBlank;
+    private bool _cursorManagerInstalled;
+    private CursorManager? _cursorManager;
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll",
         CharSet = System.Runtime.InteropServices.CharSet.Unicode,
         SetLastError = true)]
     private static extern IntPtr LoadLibraryW(string fileName);
 
-    // Eighth pass — hide the arrow over the canvas, the
-    // framework's own way. This is the "hide" half of FM's
-    // hide-and-draw; the "draw" half is the tip rendered on the
-    // canvas at the document cursor. Facts measured against the
-    // installed Windows App SDK 1.8 on the rig, in order:
-    // (1) InputSystemCursorShape has no None member, so the
-    // blank cursor is supplied as a Win32 resource —
-    // BlankCursor.dll, a resource-only DLL checked into the
-    // project, holding fully transparent CURSOR resources (ids
-    // 1 and 101, neutral language) — loaded with
-    // InputDesktopResourceCursor.CreateFromModule(dll, 101),
-    // the framework's own cursor type. (Id 1 at language 0x409
-    // returned 0x80070716, resource name not found; id 101 at
-    // neutral language succeeds.)
-    // (2) UIElement.ProtectedCursor — a protected property, set
-    // here by reflection on the canvas' platform view with a
-    // verified readback — is NOT consulted by this island: a
-    // Cross system cursor set there still sampled as the arrow
-    // over the canvas. It is still set (it can only help on
-    // islands that do consult it), but it is not the mechanism.
-    // (3) The mechanism is the ContentIsland's
-    // InputPointerSource.Cursor: a Cross set there sampled as
-    // the cross handle over the canvas. That cursor is
-    // window-wide, so it is NOT set here once — this method
-    // captures the pointer source and the blank cursor, and
-    // PollPointer applies the blank exactly while its canvas
-    // gate passes and restores the default (null) when it
-    // stops passing. That gate is what scopes the hide to the
-    // canvas: drawers, rulers, the titlebar band and every
-    // other window keep the normal arrow.
+    // Ninth pass — the cursor management system takes over the
+    // island cursor. Pass 8's findings stand and are inherited
+    // by CursorManager (CursorManager.cs), in short: (1)
+    // InputSystemCursorShape has no None member, so custom
+    // cursors are Win32 resources — CursorResources.dll,
+    // resource-only, checked into the project, holding fully
+    // transparent / crosshair CURSOR resources (ids 101 / 102,
+    // neutral language), loaded with
+    // InputDesktopResourceCursor.CreateFromModule, the
+    // framework's own cursor type. (Id 1 at language 0x409
+    // returned 0x80070716, resource name not found; neutral-
+    // language ids succeed.) (2) UIElement.ProtectedCursor — a
+    // protected property, set here by reflection on the canvas'
+    // platform view with a verified readback — is NOT consulted
+    // by this island (pass 8 measurement); it is still set, to
+    // the manager's Blank, for islands that do consult it, but
+    // it is not the mechanism. (3) The mechanism is the
+    // ContentIsland's InputPointerSource.Cursor: a Cross set
+    // there sampled as the cross handle over the canvas. That
+    // cursor is window-wide, so this method only captures the
+    // pointer source and hands it to the CursorManager; the
+    // POLL applies the managed cursor exactly while its canvas
+    // gate passes and the explicit Arrow when it stops passing.
+    // That gate is what scopes the managed
+    // cursor to the canvas: drawers, rulers, the titlebar band
+    // and every other window keep the normal arrow.
     // Retried by callers until armed (the platform view /
     // XamlRoot may not exist on the first attempt).
-    private void TryInstallProtectedCursor()
+    private void TryInstallCursorManager()
     {
-        if (_protectedCursorHidden)
+        if (_cursorManagerInstalled)
             return;
         try
         {
             if (PaperCanvas.Handler?.PlatformView is not
                 Microsoft.UI.Xaml.FrameworkElement nativeCanvas)
                 return;
-            var dllPath = Path.Combine(
-                AppContext.BaseDirectory, "BlankCursor.dll");
-            // Creation routes are tried in order and each outcome
-            // is logged with its HRESULT: the first build of this
-            // pass found CreateFromModule(fullPath, 1) returning
-            // 0x80070716 (resource name not found) against a DLL
-            // whose RT_CURSOR/RT_GROUP_CURSOR id 1 verifiably
-            // exists (language 0x409 then), so the DLL now carries
-            // ids 1 and 101 at neutral language and the routes
-            // below probe id, language and module-loading effects.
-            Microsoft.UI.Input.InputCursor? blank = null;
-            Microsoft.UI.Input.InputCursor TryRoute(
-                string label, Func<Microsoft.UI.Input.InputCursor> make)
-            {
-                try
-                {
-                    var c = make();
-                    CanvasTipCursor.Log($"blank cursor route '{label}': OK");
-                    return c;
-                }
-                catch (Exception ex)
-                {
-                    CanvasTipCursor.Log(
-                        $"blank cursor route '{label}': " +
-                        $"{ex.GetType().Name} hr=0x{ex.HResult:X8}");
-                    return null!;
-                }
-            }
-            blank ??= TryRoute("CreateFromModule(fullpath,101)", () =>
-                Microsoft.UI.Input.InputDesktopResourceCursor
-                    .CreateFromModule(dllPath, 101));
-            blank ??= TryRoute("CreateFromModule(fullpath,1)", () =>
-                Microsoft.UI.Input.InputDesktopResourceCursor
-                    .CreateFromModule(dllPath, 1));
-            blank ??= TryRoute("LoadLibrary+CreateFromModule(name,101)", () =>
-            {
-                var h = LoadLibraryW(dllPath);
-                CanvasTipCursor.Log(
-                    $"LoadLibrary blank dll: handle=0x{h.ToInt64():X}");
-                return Microsoft.UI.Input.InputDesktopResourceCursor
-                    .CreateFromModule("BlankCursor.dll", 101);
-            });
-            blank ??= TryRoute("Create(101) main module", () =>
-                Microsoft.UI.Input.InputDesktopResourceCursor.Create(101));
-            if (blank is null)
-            {
-                CanvasTipCursor.Log(
-                    "blank cursor: ALL routes failed; arrow NOT hidden");
-                return;
-            }
-            var prop = typeof(Microsoft.UI.Xaml.UIElement).GetProperty(
-                "ProtectedCursor",
-                System.Reflection.BindingFlags.NonPublic |
-                System.Reflection.BindingFlags.Instance);
-            if (prop is null)
-            {
-                CanvasTipCursor.Log(
-                    "ProtectedCursor property not found by reflection");
-                return;
-            }
-            prop.SetValue(nativeCanvas, blank);
-            var readback = prop.GetValue(nativeCanvas);
-            // ProtectedCursor above is set for completeness, but
-            // it is MEASURED not to govern this island: with a
-            // system Cross cursor set on the canvas view the same
-            // way, the in-app cursor sample over the canvas still
-            // read the standard arrow. The mechanism this island
-            // actually obeys is its InputPointerSource's Cursor
-            // (same one-variable test: Cross set there read back
-            // as the cross handle, isArrow=False). So the blank
-            // cursor and the island's pointer source are captured
-            // here, and the POLL applies/restores the cursor on
-            // canvas entry/exit (PollPointer) — the island cursor
-            // is window-wide, so the poll's canvas gate is what
-            // scopes the hide to the canvas.
             var island = nativeCanvas.XamlRoot?.ContentIsland;
             if (island is null)
             {
                 CanvasTipCursor.Log(
-                    "hide cursor: XamlRoot/ContentIsland not ready, retrying");
+                    "cursor manager: XamlRoot/ContentIsland not ready, retrying");
                 return;
             }
-            _islandPointerSource = Microsoft.UI.Input.InputPointerSource
+            var source = Microsoft.UI.Input.InputPointerSource
                 .GetForIsland(island);
-            _blankCursor = blank;
-            _protectedCursorHidden = true;
+            _cursorManager = new CursorManager(source);
+            // ProtectedCursor: set for completeness (see note
+            // (2) above), to the manager's Blank cursor.
+            var blank = _cursorManager.GetFrameworkCursor(FmCursor.Blank);
+            var prop = typeof(Microsoft.UI.Xaml.UIElement).GetProperty(
+                "ProtectedCursor",
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance);
+            string readbackNote;
+            if (prop is null)
+            {
+                readbackNote = "ProtectedCursor property not found";
+            }
+            else if (blank is null)
+            {
+                readbackNote = "blank failed to load; ProtectedCursor left unset";
+            }
+            else
+            {
+                prop.SetValue(nativeCanvas, blank);
+                var readback = prop.GetValue(nativeCanvas);
+                readbackNote =
+                    $"ProtectedCursor also set on canvas view (readback " +
+                    $"{(readback is null ? "null" : readback.GetType().Name)})";
+            }
+            _cursorManagerInstalled = true;
             CanvasTipCursor.Log(
-                "hide-and-draw armed (pass 8, user decision): blank " +
-                "resource cursor created; island InputPointerSource " +
-                $"captured (island id {island.Id}); ProtectedCursor also " +
-                $"set on canvas view (readback {(readback is null ? "null" : readback.GetType().Name)}); " +
-                "poll applies blank over canvas, restores default off it");
+                "cursor management armed (pass 9): CursorManager owns " +
+                $"the island InputPointerSource (island id {island.Id}); " +
+                readbackNote + "; poll applies Crosshair/Blank over " +
+                "canvas, explicit Arrow off it");
         }
         catch (Exception ex)
         {
             CanvasTipCursor.Log(
-                $"ProtectedCursor install FAILED: {ex.GetType().Name} hr=0x{ex.HResult:X8}: {ex.Message}");
+                $"cursor manager install FAILED: {ex.GetType().Name} hr=0x{ex.HResult:X8}: {ex.Message}");
         }
     }
 #endif
