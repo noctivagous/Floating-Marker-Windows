@@ -4433,12 +4433,22 @@ public partial class DocumentPage : ContentPage
     // band loads as built-in cursors, and out-of-band ids in a
     // side DLL throw 0x80070716 — see CursorManager.cs), loaded
     // with InputDesktopResourceCursor.CreateFromModule, the
-    // framework's own cursor type. (2) UIElement.ProtectedCursor — a
-    // protected property, set here by reflection on the canvas'
-    // platform view with a verified readback — is NOT consulted
-    // by this island (pass 8 measurement); it is still set, to
-    // the manager's Blank, for islands that do consult it, but
-    // it is not the mechanism. (3) The mechanism is the
+    // framework's own cursor type. (2) UIElement.ProtectedCursor
+    // on the canvas view mirrors the manager's current cursor
+    // (pass 11): the island's per-move processing consults the
+    // element cursor during pointer movement, so the two slots
+    // must agree. Pass 8 measured it unconsulted while parked;
+    // passes 9-10 set it to the manager's Blank "for
+    // completeness", and the black-square diagnostic (2026-11-30)
+    // showed that during movement the Blank then beat the island
+    // cursor for the whole motion — and rendered through that
+    // path as a solid black square. Leaving it unset instead
+    // lets the framework default (the standard arrow) win for
+    // the whole motion (pass 11 completion measurement: arrow
+    // for 6,893/6,893 streamed samples, no black). The manager
+    // therefore mirrors: AttachElementCursor at install, and
+    // every Set/Reassert re-applies the same cursor to both
+    // slots. (3) The mechanism is the
     // ContentIsland's InputPointerSource.Cursor: a Cross set
     // there sampled as the cross handle over the canvas. That
     // cursor is window-wide, so this method only captures the
@@ -4469,36 +4479,21 @@ public partial class DocumentPage : ContentPage
             var source = Microsoft.UI.Input.InputPointerSource
                 .GetForIsland(island);
             _cursorManager = new CursorManager(source);
-            // ProtectedCursor: set for completeness (see note
-            // (2) above), to the manager's Blank cursor.
-            var blank = _cursorManager.GetFrameworkCursor(FmCursor.Blank);
-            var prop = typeof(Microsoft.UI.Xaml.UIElement).GetProperty(
-                "ProtectedCursor",
-                System.Reflection.BindingFlags.NonPublic |
-                System.Reflection.BindingFlags.Instance);
-            string readbackNote;
-            if (prop is null)
-            {
-                readbackNote = "ProtectedCursor property not found";
-            }
-            else if (blank is null)
-            {
-                readbackNote = "blank failed to load; ProtectedCursor left unset";
-            }
-            else
-            {
-                prop.SetValue(nativeCanvas, blank);
-                var readback = prop.GetValue(nativeCanvas);
-                readbackNote =
-                    $"ProtectedCursor also set on canvas view (readback " +
-                    $"{(readback is null ? "null" : readback.GetType().Name)})";
-            }
+            // Pass 11: the canvas view's ProtectedCursor mirrors
+            // the manager's current cursor (see note (2) above).
+            // Set to a different cursor (the passes 9-10 Blank)
+            // it displaces the managed cursor for the whole of a
+            // movement; left unset, the framework's default arrow
+            // does. Mirrored, the per-move assertion and the
+            // parked slot present the same managed cursor.
+            _cursorManager.AttachElementCursor(nativeCanvas);
             _cursorManagerInstalled = true;
             CanvasTipCursor.Log(
                 "cursor management armed (pass 9): CursorManager owns " +
                 $"the island InputPointerSource (island id {island.Id}); " +
-                readbackNote + "; poll applies Crosshair/Blank over " +
-                "canvas, explicit Arrow off it");
+                "element ProtectedCursor mirrors the managed cursor " +
+                "(pass 11); poll applies Crosshair/Blank over canvas, " +
+                "explicit Arrow off it");
         }
         catch (Exception ex)
         {

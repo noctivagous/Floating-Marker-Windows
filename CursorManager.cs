@@ -9,13 +9,26 @@ namespace FloatingMarkerWindows;
 // on top of the drawn brush tip" — "so then we would have a cursor
 // management system in case we want to customize the cursor."
 //
-// This class is the single owner of the one cursor slot this
-// WinUI island actually obeys: the ContentIsland's
-// InputPointerSource.Cursor (measured in pass 8 — UIElement
-// .ProtectedCursor, set on the canvas view, is NOT consulted by
-// this island; application SetCursor is re-asserted over by the
-// framework, pass 7). That slot is window-wide, so the manager
-// knows nothing about canvases or regions: the document page's
+// This class is the single owner of the cursor over the
+// canvas. It applies the managed cursor to TWO slots, which
+// must always agree: (1) the ContentIsland's
+// InputPointerSource.Cursor — the slot that governs while the
+// pointer is parked (application SetCursor is re-asserted
+// over by the framework, pass 7); and (2) the canvas view's
+// UIElement.ProtectedCursor, which the island's per-move
+// processing consults DURING pointer movement (black-square
+// diagnostic, 2026-11-30). Pass 8 measured slot (2) unconsulted
+// while parked, and passes 9-10 set it to the manager's Blank
+// "for completeness": during movement it displaced the managed
+// cursor for the whole motion, and the Blank through that path
+// rendered as a solid black square. Leaving it unset is no
+// better (pass 11 completion measurement): the framework
+// default — the standard arrow — then wins for the whole
+// motion instead. So the manager mirrors its current cursor
+// onto the element (AttachElementCursor): whichever slot a
+// given moment consults, it finds the managed cursor.
+// The island slot is window-wide, so the manager knows
+// nothing about canvases or regions: the document page's
 // pointer poll decides WHICH named cursor should be current
 // (its canvas gate is the region rule) and the manager applies
 // it and re-asserts it periodically.
@@ -109,6 +122,12 @@ internal sealed class CursorManager
     private readonly InputPointerSource _source;
     private readonly Dictionary<FmCursor, InputCursor> _loaded = new();
 
+    // The canvas view whose ProtectedCursor mirrors Current
+    // (see the header comment), and the protected property
+    // itself, resolved once by reflection — the pass 8/9 route.
+    private Microsoft.UI.Xaml.FrameworkElement? _element;
+    private System.Reflection.PropertyInfo? _elementCursorProp;
+
     // What the manager has applied (or last tried to apply) to
     // the island slot. FmCursor.None = framework default.
     public FmCursor Current { get; private set; } = FmCursor.None;
@@ -116,6 +135,53 @@ internal sealed class CursorManager
     public CursorManager(InputPointerSource source)
     {
         _source = source;
+    }
+
+    // Attach the canvas view: from now on its ProtectedCursor
+    // mirrors the manager's current cursor, so the island's
+    // per-move processing asserts the managed cursor too
+    // (pass 11 — see the header comment for the two ways a
+    // disagreeing or unset element cursor takes over during
+    // movement). Called once, at install.
+    public void AttachElementCursor(
+        Microsoft.UI.Xaml.FrameworkElement element)
+    {
+        _element = element;
+        _elementCursorProp = typeof(Microsoft.UI.Xaml.UIElement)
+            .GetProperty("ProtectedCursor",
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance);
+        if (_elementCursorProp is null)
+        {
+            CanvasTipCursor.Log(
+                "cursor manager: ProtectedCursor property not " +
+                "found; element mirror unavailable");
+            return;
+        }
+        MirrorElementCursor();
+        CanvasTipCursor.Log(
+            "cursor manager: canvas view ProtectedCursor " +
+            "attached as mirror of the managed cursor");
+    }
+
+    // Apply the current cursor to the attached element, if any.
+    // Called on every Set transition and every Reassert, so the
+    // two slots cannot drift apart.
+    private void MirrorElementCursor()
+    {
+        if (_element is null || _elementCursorProp is null)
+            return;
+        try
+        {
+            _elementCursorProp.SetValue(_element,
+                GetFrameworkCursor(Current));
+        }
+        catch (Exception ex)
+        {
+            CanvasTipCursor.Log(
+                "cursor manager: element mirror FAILED: " +
+                $"{ex.GetType().Name} hr=0x{ex.HResult:X8}");
+        }
     }
 
     // The framework cursor object for a name, loaded lazily and
@@ -175,6 +241,7 @@ internal sealed class CursorManager
             return;
         _source.Cursor = GetFrameworkCursor(name);
         Current = name;
+        MirrorElementCursor();
         CanvasTipCursor.Log(
             $"cursor manager -> {name} (island cursor applied)");
     }
@@ -189,6 +256,7 @@ internal sealed class CursorManager
     public void Reassert()
     {
         _source.Cursor = GetFrameworkCursor(Current);
+        MirrorElementCursor();
     }
 }
 #endif

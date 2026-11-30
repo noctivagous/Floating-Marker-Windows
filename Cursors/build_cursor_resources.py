@@ -4,7 +4,15 @@
 Pass 10: the cursors live in the app EXE, not in a side DLL.
 Outputs, next to this script:
   blank.cur     - 32x32, fully transparent, hotspot (16,16).
-                  RT_GROUP_CURSOR id 218 in the exe.
+                  RT_GROUP_CURSOR id 218 in the exe. Empty under
+                  BOTH cursor readings: the alpha channel is all
+                  zero AND the classic AND/XOR mask pair reads
+                  transparent (AND mask all ones, XOR all zero).
+                  Pass 11: the first blank had an all-zero AND
+                  mask, whose classic reading (AND=0, XOR=0) is
+                  solid BLACK - it rendered as a 32x32 black
+                  square wherever the mask path was used
+                  (black-square diagnostic, 2026-11-30).
   crosshair.cur - 32x32, transparent except a crosshair.
                   RT_GROUP_CURSOR id 217 in the exe.
   app.rc        - the resource script the build compiles (rc.exe,
@@ -83,18 +91,23 @@ def crosshair_pixel(x, y):
     return (0, 0, 0, 0)
 
 
-def write_cur(path, pixel_fn):
+def write_cur(path, pixel_fn, and_fill=0):
     """Write a single-image .cur: ICONDIR + entry + DIB image.
 
     The image is a BITMAPINFOHEADER (height doubled, XOR + AND)
     followed by the XOR mask (32 bpp BGRA, bottom-up) and a 1 bpp
-    AND mask (all zero: the alpha channel rules transparency).
+    AND mask filled with `and_fill` bytes. The crosshair keeps
+    and_fill=0 (its alpha channel rules transparency, as before).
+    The blank is written with and_fill=0xFF so the classic mask
+    reading is transparent too: display = (screen AND and_bit)
+    XOR xor_bit, so AND=1 / XOR=0 leaves the screen untouched,
+    while AND=0 / XOR=0 forces black (pass 11).
     """
     xor = bytearray()
     for y in range(SIZE - 1, -1, -1):          # bottom-up rows
         for x in range(SIZE):
             xor += bytes(pixel_fn(x, y))
-    and_mask = bytes((SIZE // 8) * SIZE)       # 32 rows x 4 bytes
+    and_mask = bytes([and_fill]) * ((SIZE // 8) * SIZE)  # 32 rows x 4 B
     header = struct.pack(
         "<IiiHHIIiiII",
         40, SIZE, SIZE * 2, 1, 32, 0, len(xor) + len(and_mask),
@@ -138,6 +151,37 @@ def measure(path):
         "dib": (iw, ih), "line_span": span, "line_centre": centre,
         "line_pixels": len(line),
     }
+
+
+def verify_blank(path):
+    """Assert the blank is empty under BOTH cursor readings.
+
+    Alpha reading: every XOR pixel is (0,0,0,0) - alpha zero and
+    colour zero. Classic mask reading: every AND bit is 1 and
+    every XOR bit is 0, so (screen AND 1) XOR 0 = screen, i.e.
+    transparent. (The XOR mask of a 32 bpp cursor doubles as the
+    classic colour plane: its per-pixel bit in the monochrome
+    reading is the colour value, here all zero.) Reads the built
+    bytes back; returns a list of failure strings (empty = pass).
+    """
+    data = path.read_bytes()
+    _r, _t, _c = struct.unpack_from("<HHH", data, 0)
+    _w, _h, _cc, _res, _hx, _hy, _bytes, off = struct.unpack_from(
+        "<BBBBHHII", data, 6)
+    xor_off = off + 40
+    xor_len = SIZE * SIZE * 4
+    xor = data[xor_off:xor_off + xor_len]
+    and_mask = data[xor_off + xor_len:xor_off + xor_len
+                    + (SIZE // 8) * SIZE]
+    fails = []
+    if any(xor):
+        fails.append("blank XOR mask is not all zero "
+                     "(alpha/colour reading not empty)")
+    if len(and_mask) != (SIZE // 8) * SIZE or any(
+            b != 0xFF for b in and_mask):
+        fails.append("blank AND mask is not all ones "
+                     "(classic mask reading not transparent)")
+    return fails
 
 
 APP_RC = """// Application Win32 resources for Floating Marker Windows
@@ -201,7 +245,7 @@ LANGUAGE 0x09, 0x01
 
 
 def main():
-    write_cur(OUT / "blank.cur", blank_pixel)
+    write_cur(OUT / "blank.cur", blank_pixel, and_fill=0xFF)
     write_cur(OUT / "crosshair.cur", crosshair_pixel)
     (OUT / "app.rc").write_text(APP_RC, encoding="ascii")
 
@@ -222,6 +266,12 @@ def main():
     if measure(OUT / "blank.cur")["line_pixels"] != 0:
         print("FAIL: blank cursor carries line pixels")
         ok = False
+    for fail in verify_blank(OUT / "blank.cur"):
+        print(f"FAIL: {fail}")
+        ok = False
+    if ok:
+        print("blank.cur: empty under alpha AND classic mask "
+              "readings (XOR all zero, AND mask all ones)")
     print("cursor resources OK" if ok else "cursor resources FAILED")
     return 0 if ok else 1
 
