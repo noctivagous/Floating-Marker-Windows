@@ -202,8 +202,9 @@ namespace FloatingMarkerWindows;
 // (arcByThreeP2) points; from an empty stroke the first 6 deposits
 // the start as a hard corner. Sequencing follows NibGlider's
 // PathDrawingSession: any other point key while the end is pending
-// completes the arc as its end, and Escape/Q cancels only the arc's
-// own points, never the rest of the live stroke.
+// completes the arc as its end. Escape/Q cancels the whole live
+// stroke, FM's escape semantics (pass 12 reversed the fifth pass's
+// arc-points-only cancel — see CancelLiveStroke).
 //
 // Infinite-canvas navigation (batch 1, after pass 10): the canvas
 // is a viewport over an unbounded document. The view state is the
@@ -261,25 +262,67 @@ namespace FloatingMarkerWindows;
 // and the authored mode points (FMShapeKeyDrawable's
 // pointsArrayForModeBounds), saved in fmkr:FMSPShapeKeyInfo.
 //
-// Brush tip palette keys (batch 3): the number row selects
-// palette segments directly, using the palette's own segment
-// labels (FM's Brush Tip Width Palette is an 11-segment control
-// labelled ~,1,2,3,4,5,6,7,8,9,0): ` selects the custom slot
-// (segment 0), 1..9 select segments 1..9, and 0 selects segment
-// 10. FM Mac binds no digit keys at all — its only palette keys
-// are index increment/decrement (= / -), and even those are
-// commented out in its InputInteractionManager — so direct
-// digit selection is this port's completion, keyed by FM's own
-// labels. Collision with the arc key (6), resolved by state as
-// FM resolves its own dual-claimed keys (C, Z): the digit keys
-// select segments only while IDLE — no live stroke points, no
-// arc sequence, no shape in progress. While drawing, 6 stays
-// Arc By Three Points and the other digits stay inert, exactly
-// as before. Selecting a segment applies its width (and with
-// it the tip height, width x Height %) through the existing
-// MarkerSettings.PaletteIndex path: the palette strip in
-// Marker Settings moves, the status readout reports the change,
-// and the drawn tip and tip cursor take the new size.
+// Brush tip palette keys (batch 3, corrected by pass 12): the
+// number row selects palette segments directly, using the
+// palette's own segment labels (FM's Brush Tip Width Palette
+// is an 11-segment control labelled ~,1,2,3,4,5,6,7,8,9,0):
+// ` selects the custom slot (segment 0), 1..9 select segments
+// 1..9, and 0 selects segment 10. Batch 3 recorded that "FM
+// Mac binds no digit keys at all" — that was wrong: the
+// binding is not in FM's plist but in its code.
+// InputInteractionManager.keyDown checks numKeysAndTildeDict
+// (keycodes 50,18..29 -> segments 0..10) BEFORE dispatching
+// to the plist functions, in ANY drawing state, and returns —
+// so in FM a digit selects its segment mid-stroke and
+// mid-entity too, and the sequence in progress is never
+// disturbed. Pass 12 matches that: the palette branch in
+// HandleKeyClick is gated only by the modal branches above
+// it, exactly as FM's rectangle-select check pre-empts its
+// digit check. (FM's = / - palette increment keys, plist
+// keycodes 24/27, remain unbound in this port, as before.)
+// The one deliberate divergence is digit 6. FM's plist arc
+// entry "6" is a KEYCODE: Mac keycode 6 is the physical Z
+// key, and FM's digit 6 (keycode 22) selects segment 6 like
+// every other digit — FM has no collision. The fifth pass
+// read the plist keycode as the digit character, and the
+// user directed (2026-11-30) that the port's arc entry be
+// restored on digit 6 as a Path key in every state; so in
+// this port digit 6 is the arc, and segment 6 is selected by
+// clicking the strip. Selecting a segment applies its width
+// (and with it the tip height, width x Height %) through the
+// existing MarkerSettings.PaletteIndex path: the palette
+// strip in Marker Settings moves, the status readout reports
+// the change, and the drawn tip and tip cursor take the new
+// size.
+//
+// Sequence families (pass 12): the drawing dispatch is
+// organised as the user's sequence-family model — Path keys
+// and Shape keys are separate families; every Path key can
+// start and contribute to the one live path, mixing freely;
+// Shape keys have individual sequences and do not flow into
+// each other; a Shape key during a Path sequence stops the
+// Path (discarded — FM's escape) and begins the Shape; End
+// (A) finalizes and Q cancels in both families. The audit
+// against FM Mac source and every fix it produced are
+// recorded in the picture doc, entry 2p. All drawing-key
+// meaning lives in the KeyMap table (see the family section
+// above TryDrawingKey): the dispatch consumes the map, so
+// FM's future selectable keyboard layouts swap the map, not
+// the dispatch.
+//
+// Brush tip keys and the keymap census (pass 12, item g):
+// I/O/P set the tip shape (Shift+P = uniform path, Alt+P =
+// FM's thin-line-work variant), = / - nudge the width by
+// 0.5 (MarkerSettings.NudgeBrushWidth), and the keypad
+// digits are an absolute-azimuth compass — all read from
+// the same KeyMap. The full census of FM's 132-entry
+// keyboardMappingsDescriptions.plist against the port is
+// FM-Keymap-Census.md in the study folder; the small
+// dispatch corrections it produced (Shift+D corner-type
+// cycle, Ctrl+A/G/P/L snapping toggles, Alt+G grid
+// visibility, Ctrl+1..4 layer activation, the Shift gate on
+// the drawing dispatch) are marked "pass 12 census fix" at
+// their branches.
 public partial class DocumentPage : ContentPage
 {
     private enum KeySource { Physical, OnScreen, Control }
@@ -390,24 +433,15 @@ public partial class DocumentPage : ContentPage
         _ => "",
     };
 
-    // The palette segment a number-row key selects, by the
-    // palette's own segment labels (~,1..9,0): the backquote is
-    // the custom slot (segment 0) and 0 is segment 10.
-    private static int? PaletteKeyIndex(string identity) => identity switch
-    {
-        "`" => 0,
-        "1" => 1,
-        "2" => 2,
-        "3" => 3,
-        "4" => 4,
-        "5" => 5,
-        "6" => 6,
-        "7" => 7,
-        "8" => 8,
-        "9" => 9,
-        "0" => 10,
-        _ => null,
-    };
+    // The palette segment a number-row key selects, read from
+    // the keymap's Palette bindings (the palette's own segment
+    // labels ~,1..9,0: the backquote is the custom slot, segment
+    // 0, and 0 is segment 10). Digit 6 has no Palette binding —
+    // it is the Arc binding (pass 12).
+    private static int? PaletteKeyIndex(string identity) =>
+        BindingFor(identity) is { Role: KeyRole.Palette } binding
+            ? binding.PaletteSegment
+            : null;
     private string? _currentFilePath;
     private string _inkColorName = "Black";
     private bool _inkOpen = true;
@@ -1015,6 +1049,48 @@ public partial class DocumentPage : ContentPage
             _shadingOn = !_shadingOn;
             RefreshChipStates();
         }
+        else if (stroke.Control && identity == "A")
+        {
+            // FM ^0: Toggle Angle Snapping (pass 12 census fix —
+            // the snapping toggles exist in Drawing Settings; FM
+            // binds them to Ctrl+letter keys).
+            DrawingSettings.Current.SnapAngle =
+                !DrawingSettings.Current.SnapAngle;
+        }
+        else if (stroke.Control && identity == "G")
+        {
+            // FM ^5: Toggle Grid Snapping.
+            DrawingSettings.Current.GridSnapping =
+                !DrawingSettings.Current.GridSnapping;
+        }
+        else if (stroke.Control && identity == "P")
+        {
+            // FM ^35: Toggle Point Snapping.
+            DrawingSettings.Current.SnapPoints =
+                !DrawingSettings.Current.SnapPoints;
+        }
+        else if (stroke.Control && identity == "L")
+        {
+            // FM ^37: Toggle Length Snapping. Plain L stays the
+            // Layers drawer toggle, as in FM.
+            DrawingSettings.Current.SnapLength =
+                !DrawingSettings.Current.SnapLength;
+        }
+        else if (stroke.Control && identity is ("1" or "2" or "3" or "4"))
+        {
+            // FM @18-@21 (Cmd+1..4): activate layer 1-4 (pass 12
+            // census fix; Ctrl stands in for Cmd as elsewhere in
+            // the port). Mirrors the layer-row tap handler.
+            var index = identity[0] - '1';
+            if (index < _document.Layers.Count &&
+                index != _document.ActiveLayerIndex)
+            {
+                ResetEditState();
+                _document.ActiveLayerIndex = index;
+                _activeLayer = _document.ActiveLayer.Name;
+                RefreshLayerRows();
+            }
+        }
         else if (!stroke.Control && _rectActive && _livePoints.Count == 0)
         {
             // Rectangle select is open (FM's C-key mode): the cursor
@@ -1093,21 +1169,103 @@ public partial class DocumentPage : ContentPage
             // the brush tip when there is not.
             TryTransformKey(identity, stroke);
         }
-        else if (!stroke.Control && !stroke.Shift && _livePoints.Count == 0 &&
-                 _arcStage == ArcStage.None && _shapeKind == ShapeKind.None &&
+        else if (!stroke.Control && !stroke.Shift &&
                  PaletteKeyIndex(identity) is { } paletteIndex)
         {
-            // Number-row palette keys (batch 3), idle only — see
-            // the header comment. While drawing, the digits keep
-            // their drawing meaning below (6 = arc).
+            // Number-row palette keys: FM handles the digit row
+            // BEFORE its function dispatch, in any drawing state
+            // (InputInteractionManager.keyDown: the
+            // numKeysAndTildeDict check returns before the plist
+            // dispatch), so a digit selects its segment mid-Path
+            // and mid-Shape too and never disturbs the active
+            // sequence — later points simply carry the new width.
+            // The modal branches above (rectangle select, cart,
+            // point editing) still pre-empt, as FM's
+            // rectangle-select check pre-empts its digit check.
+            // Digit 6 is not a palette key in this port: it is
+            // the arc (pass 12; see the header comment).
             MarkerSettings.Current.PaletteIndex = paletteIndex;
             InvalidateCanvas();
             UpdateStatus();
         }
-        else if (!stroke.Control && TryDrawingKey(identity))
+        else if (!stroke.Control &&
+                 BindingFor(identity)?.Role == KeyRole.TipShape)
+        {
+            // Brush tip shape keys (pass 12 item g; FM plist
+            // keycodes 34/31/35, InputInteractionManager.swift:
+            // 1238-1262): I ellipse, O rectangle, P uniform.
+            // Shift+P is FM's uniformPathBrushTipKeyPress; Alt+P
+            // is its thin-line-work variant (uniform path, stroke
+            // only, 1 pt). They act in any drawing state and never
+            // disturb the active sequence. Plain I inside point
+            // editing stays Insert — the modal branch above
+            // pre-empts this one.
+            var marker = MarkerSettings.Current;
+            if (identity == "P" && stroke.Alt)
+            {
+                marker.BrushTip = BrushTipKind.UniformPath;
+                marker.RepresentationMode = "stroke only";
+                marker.BrushWidth = 1;
+            }
+            else if (identity == "P" && stroke.Shift)
+            {
+                marker.BrushTip = BrushTipKind.UniformPath;
+            }
+            else
+            {
+                marker.BrushTip = BindingFor(identity)!.Value.Tip;
+            }
+            InvalidateCanvas();
+        }
+        else if (!stroke.Control && !stroke.Shift &&
+                 BindingFor(identity)?.Role == KeyRole.WidthNudge)
+        {
+            // FM keycodes 24/27 and their Option tiers (~24/~27):
+            // bezierPathStrokeWidth ± 0.5 (pass 12 item g).
+            MarkerSettings.Current.NudgeBrushWidth(
+                BindingFor(identity)!.Value.Amount);
+            InvalidateCanvas();
+        }
+        else if (!stroke.Control && !stroke.Shift && !stroke.Alt &&
+                 BindingFor(identity)?.Role == KeyRole.Compass)
+        {
+            // FM keypad compass (keycodes 83-92): an absolute
+            // brush angle. The AzimuthDegrees setter snaps to
+            // multiples of 5; every compass angle is a multiple
+            // of 45.
+            MarkerSettings.Current.AzimuthDegrees =
+                (int)BindingFor(identity)!.Value.Amount;
+            InvalidateCanvas();
+        }
+        else if (!stroke.Control && stroke.Shift && identity == "D")
+        {
+            // FM $2 (Shift+D): Switch Rounded Corner — cycles the
+            // corner rounding type arc -> b-spline -> bevel (pass
+            // 12 census fix; the type itself is Drawing Settings
+            // state the D deposit already honours).
+            var types = new[] { "arc", "b-spline", "bevel" };
+            var current = Array.IndexOf(types,
+                DrawingSettings.Current.CornerRoundingType);
+            DrawingSettings.Current.CornerRoundingType =
+                types[(current + 1) % types.Length];
+        }
+        else if (!stroke.Control && !stroke.Shift && stroke.Alt &&
+                 identity == "G")
+        {
+            // FM ~5 (Option+G): Toggle Grid Visibility (pass 12
+            // census fix).
+            DrawingSettings.Current.ShowGrid =
+                !DrawingSettings.Current.ShowGrid;
+        }
+        else if (!stroke.Control && !stroke.Shift && TryDrawingKey(identity))
         {
             // Handled by the drawing dispatch (deposit / finish /
-            // cancel / erase / undo / redo).
+            // cancel / erase / undo / redo). Shift is gated out
+            // (pass 12 census): in FM a shifted letter is a
+            // separate plist entry, and the only shifted entry in
+            // this dispatch's territory ($2, Shift+D) is handled
+            // above — an unlisted shifted drawing key is inert in
+            // FM, so it deposits nothing here either.
         }
         else if (!stroke.Control && identity == "K")
         {
@@ -2965,58 +3123,208 @@ public partial class DocumentPage : ContentPage
 
     // ---------- drawing (fourth pass) ----------
 
+    // ---------- sequence families (pass 12) ----------
+    // The keyboard setup is organised as sequence FAMILIES over
+    // one dispatch — the user's model (2026-11-30): FM is "a
+    // drawing machine environment where there is no thinking
+    // about the program's own workings for drawings", and the
+    // FMStrokePath can be entered by any point type. The PATH
+    // family is the FMStroke point keys (IsPathKey): every one
+    // of them can start the one live path and every one
+    // contributes to it, point types mixing freely — arc to
+    // straight line and back inside a single stroke. The SHAPE
+    // family is the multistate entities (U/Y/J): each has its
+    // own individual sequence and they do not flow into each
+    // other. A Shape key pressed during a Path sequence just
+    // stops the Path and begins the Shape — FM's entity key
+    // handlers call escapeCurrentActivityKeyPress() first, and
+    // escape DISCARDS the in-progress path, never deposits it
+    // (LineWorkInteractionEntity.swift: the entity handlers at
+    // 2540ff, escapeCurrentActivityKeyPress at 1749). A Path key
+    // pressed during a Shape sequence escapes the Shape and
+    // deposits its point (FM's point-key handlers do the same,
+    // e.g. bSplineKeyPress at 1387). In both families the End
+    // key (A) finalizes and Q cancels. Future families (Nozzle,
+    // vector-painting incl. Grid Paint Labs functionality,
+    // Particle Systems) slot in as a new SequenceFamily case
+    // with their own key set and sequence state; families draw
+    // on the app's shared resources (grid, layers, ink,
+    // snapping), never private copies.
+    private enum SequenceFamily { None, Path, Shape }
+
+    private SequenceFamily ActiveFamily =>
+        _shapeKind != ShapeKind.None ? SequenceFamily.Shape :
+        _livePoints.Count > 0 || _arcStage != ArcStage.None
+            ? SequenceFamily.Path
+            : SequenceFamily.None;
+
+    // The KEYMAP: this table is the port's keyboardMappings —
+    // the single place that says what a key MEANS. FM dispatches
+    // through its keyboardMappingsDescriptions.plist (by Mac
+    // keycode, InputInteractionManager.selectorFromKeyEventString)
+    // and NibGlider through its keymap; here the drawing dispatch
+    // and the family classification below consume this table and
+    // nothing else, so a future selectable-layout feature (FM
+    // will have several layouts for different purposes) swaps
+    // this table — one layout = one table — instead of touching
+    // the dispatch. PointKind/BowFacingA apply to PathPoint
+    // bindings; Shape to Shape bindings; PaletteSegment to
+    // Palette bindings.
+    private enum KeyRole
+    {
+        PathPoint, Arc, Shape, End, Complete, Stamp, Cancel,
+        ErasePoint, UndoOrErase, Redo, Palette,
+        TipShape, WidthNudge, Compass,
+    }
+
+    private readonly record struct KeyBinding(
+        KeyRole Role,
+        DocPointKind PointKind = DocPointKind.BSpline,
+        bool BowFacingA = true,
+        ShapeKind Shape = ShapeKind.None,
+        int PaletteSegment = -1,
+        BrushTipKind Tip = BrushTipKind.Rectangle,
+        double Amount = 0);
+
+    private static readonly IReadOnlyDictionary<string, KeyBinding> KeyMap =
+        new Dictionary<string, KeyBinding>
+        {
+            // Path family: FMStroke point deposits.
+            ["F"] = new(KeyRole.PathPoint, DocPointKind.BSpline),
+            ["S"] = new(KeyRole.PathPoint, DocPointKind.BSpline),
+            ["D"] = new(KeyRole.PathPoint, DocPointKind.RoundedCorner),
+            ["G"] = new(KeyRole.PathPoint, DocPointKind.HardCorner),
+            ["E"] = new(KeyRole.PathPoint, DocPointKind.RoundedCornerBowedLine, BowFacingA: true),
+            ["C"] = new(KeyRole.PathPoint, DocPointKind.RoundedCornerBowedLine, BowFacingA: false),
+            ["T"] = new(KeyRole.PathPoint, DocPointKind.HardCornerBowedLine, BowFacingA: true),
+            ["B"] = new(KeyRole.PathPoint, DocPointKind.HardCornerBowedLine, BowFacingA: false),
+            ["6"] = new(KeyRole.Arc),
+            // Shape family: the multistate entities.
+            ["U"] = new(KeyRole.Shape, Shape: ShapeKind.RectByTwoLines),
+            ["Y"] = new(KeyRole.Shape, Shape: ShapeKind.EllipseByTwoAxes),
+            ["J"] = new(KeyRole.Shape, Shape: ShapeKind.ShapeInQuad),
+            // The families' closing keys and Path auxiliaries.
+            ["A"] = new(KeyRole.End),
+            ["R"] = new(KeyRole.Complete),
+            ["W"] = new(KeyRole.Stamp),
+            ["Q"] = new(KeyRole.Cancel),
+            ["Escape"] = new(KeyRole.Cancel),
+            ["Backspace"] = new(KeyRole.ErasePoint),
+            ["Z"] = new(KeyRole.UndoOrErase),
+            ["X"] = new(KeyRole.Redo),
+            // Number-row palette segments, by the palette's own
+            // segment labels (~,1..9,0). Digit 6 is NOT here: it
+            // is the Arc binding above (pass 12 — see the header
+            // comment for the FM keycode archaeology and the
+            // user's direction).
+            ["`"] = new(KeyRole.Palette, PaletteSegment: 0),
+            ["1"] = new(KeyRole.Palette, PaletteSegment: 1),
+            ["2"] = new(KeyRole.Palette, PaletteSegment: 2),
+            ["3"] = new(KeyRole.Palette, PaletteSegment: 3),
+            ["4"] = new(KeyRole.Palette, PaletteSegment: 4),
+            ["5"] = new(KeyRole.Palette, PaletteSegment: 5),
+            ["7"] = new(KeyRole.Palette, PaletteSegment: 7),
+            ["8"] = new(KeyRole.Palette, PaletteSegment: 8),
+            ["9"] = new(KeyRole.Palette, PaletteSegment: 9),
+            ["0"] = new(KeyRole.Palette, PaletteSegment: 10),
+            // Brush tip keys (pass 12 item g; FM InputInteraction-
+            // Manager.swift:1238-1262, plist keycodes 34/31/35).
+            // Shift+P upgrades to UniformPath and Alt+P is FM's
+            // thin-line-work variant; both are resolved in the
+            // TipShape branch of HandleKeyClick.
+            ["I"] = new(KeyRole.TipShape, Tip: BrushTipKind.Ellipse),
+            ["O"] = new(KeyRole.TipShape, Tip: BrushTipKind.Rectangle),
+            ["P"] = new(KeyRole.TipShape, Tip: BrushTipKind.Uniform),
+            // Width nudge (FM keycodes 24/27): FM nudges
+            // bezierPathStrokeWidth by 0.5 — NOT a palette step,
+            // despite the plist entry names.
+            ["="] = new(KeyRole.WidthNudge, Amount: 0.5),
+            ["-"] = new(KeyRole.WidthNudge, Amount: -0.5),
+            // Keypad compass (FM keycodes 83-92): absolute brush
+            // angles on the keypad's spatial layout. NumPad5 and
+            // NumPad0 are unbound in FM.
+            ["NumPad7"] = new(KeyRole.Compass, Amount: 135),
+            ["NumPad8"] = new(KeyRole.Compass, Amount: 90),
+            ["NumPad9"] = new(KeyRole.Compass, Amount: 45),
+            ["NumPad4"] = new(KeyRole.Compass, Amount: 180),
+            ["NumPad6"] = new(KeyRole.Compass, Amount: 0),
+            ["NumPad1"] = new(KeyRole.Compass, Amount: 225),
+            ["NumPad2"] = new(KeyRole.Compass, Amount: 270),
+            ["NumPad3"] = new(KeyRole.Compass, Amount: 315),
+        };
+
+    private static KeyBinding? BindingFor(string identity) =>
+        KeyMap.TryGetValue(identity, out var binding) ? binding : null;
+
+    // The Path family's keys: the point deposits and the arc.
+    private static bool IsPathKey(string identity) =>
+        BindingFor(identity)?.Role is KeyRole.PathPoint or KeyRole.Arc;
+
+    private static bool IsShapeKey(string identity, out ShapeKind kind)
+    {
+        var binding = BindingFor(identity);
+        kind = binding?.Shape ?? ShapeKind.None;
+        return binding?.Role == KeyRole.Shape;
+    }
+
     // FM's drawing keys, per the Keyboard Panel definitions. Returns
     // true when the key was a drawing key. See the mapping table at
     // the top of this file.
     private bool TryDrawingKey(string identity)
     {
-        // Shape tools (batch 2) intercept first: while a shape is
-        // in progress, its own key advances it, A ends it (deposit
-        // from the final state, escape before it — FM's
-        // DrawingEntity.end()), Escape/Q escapes it, and any other
-        // drawing key escapes the shape and then acts normally
-        // (FM escapes the current activity when another activity
-        // begins).
-        if (_shapeKind != ShapeKind.None)
+        var binding = BindingFor(identity);
+        // A Shape key stops whatever sequence is running — a
+        // live Path (discarded, FM's escape) or another Shape
+        // (reset) — and begins/advances its own sequence.
+        // ShapeKeyPress owns those transitions.
+        if (binding?.Role == KeyRole.Shape)
         {
-            switch (identity)
-            {
-                case "U": ShapeKeyPress(ShapeKind.RectByTwoLines); return true;
-                case "Y": ShapeKeyPress(ShapeKind.EllipseByTwoAxes); return true;
-                case "J": ShapeKeyPress(ShapeKind.ShapeInQuad); return true;
-                case "A": EndShape(); return true;
-                case "Escape": case "Q": CancelShape(); return true;
-            }
-            CancelShape();
+            ShapeKeyPress(binding.Value.Shape);
+            return true;
         }
-        switch (identity)
+        // Inside a Shape sequence: End finalizes (deposit from
+        // the final state, escape before it — FM's
+        // DrawingEntity.end()), Q/Escape cancels, and a Path key
+        // escapes the Shape and deposits its point. Every other
+        // key leaves the sequence untouched and falls through to
+        // the caller's remaining branches (steering, drawers) —
+        // a sequence is steered by the cursor, so movement keys
+        // must never disturb it.
+        if (ActiveFamily == SequenceFamily.Shape)
         {
-            case "U": ShapeKeyPress(ShapeKind.RectByTwoLines); return true;
-            case "Y": ShapeKeyPress(ShapeKind.EllipseByTwoAxes); return true;
-            case "J": ShapeKeyPress(ShapeKind.ShapeInQuad); return true;
-            case "F": DepositPoint(DocPointKind.BSpline); return true;
-            case "S": DepositPoint(DocPointKind.BSpline); return true;
-            case "D": DepositPoint(DocPointKind.RoundedCorner); return true;
-            case "G": DepositPoint(DocPointKind.HardCorner); return true;
-            case "E": DepositPoint(DocPointKind.RoundedCornerBowedLine, CurrentBow(facingA: true)); return true;
-            case "C": DepositPoint(DocPointKind.RoundedCornerBowedLine, CurrentBow(facingA: false)); return true;
-            case "T": DepositPoint(DocPointKind.HardCornerBowedLine, CurrentBow(facingA: true)); return true;
-            case "B": DepositPoint(DocPointKind.HardCornerBowedLine, CurrentBow(facingA: false)); return true;
-            case "A": FinishStroke(closed: false); return true;
-            case "R": FinishStroke(closed: true); return true;
-            case "W": StampStroke(); return true;
-            case "6": ArcKeyPress(); return true;
-            case "Q": CancelLiveStroke(); return true;
-            case "Escape": CancelLiveStroke(); return true;
-            case "Backspace": EraseLastLivePoint(); return true;
-            case "Z":
+            switch (binding?.Role)
+            {
+                case KeyRole.End: EndShape(); return true;
+                case KeyRole.Cancel: CancelShape(); return true;
+                case KeyRole.PathPoint: case KeyRole.Arc:
+                    CancelShape();
+                    break;
+                default: return false;
+            }
+        }
+        switch (binding?.Role)
+        {
+            case KeyRole.PathPoint:
+                DepositPoint(binding!.Value.PointKind,
+                    binding.Value.PointKind is DocPointKind.RoundedCornerBowedLine
+                        or DocPointKind.HardCornerBowedLine
+                        ? CurrentBow(binding.Value.BowFacingA)
+                        : null);
+                return true;
+            case KeyRole.Arc: ArcKeyPress(); return true;
+            case KeyRole.End: FinishStroke(closed: false); return true;
+            case KeyRole.Complete: FinishStroke(closed: true); return true;
+            case KeyRole.Stamp: StampStroke(); return true;
+            case KeyRole.Cancel: CancelLiveStroke(); return true;
+            case KeyRole.ErasePoint: EraseLastLivePoint(); return true;
+            case KeyRole.UndoOrErase:
                 // While drawing, Z erases the last live point (FM's
                 // Erase Last Live Point); otherwise it is Undo, as the
                 // Keyboard Panel's Z key is captioned.
                 if (_livePoints.Count > 0) EraseLastLivePoint();
                 else { _document.Undo(); ResetEditState(); }
                 return true;
-            case "X": _document.Redo(); ResetEditState(); return true;
+            case KeyRole.Redo: _document.Redo(); ResetEditState(); return true;
             default: return false;
         }
     }
@@ -3029,8 +3337,11 @@ public partial class DocumentPage : ContentPage
     // trailing point at the cursor; the press that would fix the
     // last point deposits instead. Pressing a DIFFERENT tool's key
     // escapes the current entity and starts the new one (FM's
-    // rule); starting a shape while a stroke is live escapes the
-    // stroke (FM's escapeCurrentActivity on entering multistate).
+    // rule — the entity handlers escape when the current entity
+    // is a different one); starting a shape while a Path sequence
+    // is live stops the Path: CancelLiveStroke discards ALL its
+    // points including an open arc's (FM's escapeCurrentActivity
+    // on entering multistate).
     private void ShapeKeyPress(ShapeKind kind)
     {
         if (_mode == EditMode.Selected)
@@ -3038,10 +3349,7 @@ public partial class DocumentPage : ContentPage
         if (_shapeKind != kind)
         {
             CancelShape();
-            if (_livePoints.Count > 0)
-                CancelLiveStroke();
-            if (_arcStage != ArcStage.None)
-                CancelArcSequence();
+            CancelLiveStroke();
             _shapeKind = kind;
             _shapePoints.Clear();
         }
@@ -3411,16 +3719,22 @@ public partial class DocumentPage : ContentPage
 
     private void CancelLiveStroke()
     {
-        // With an arc sequence open, Q/Escape cancels only the arc's
-        // own points; a second press quits the stroke itself.
-        if (_arcStage != ArcStage.None)
-        {
-            CancelArcSequence();
-            return;
-        }
-        if (_livePoints.Count == 0)
+        // FM's Escape Current Activity for a live path: the WHOLE
+        // stroke is discarded in one press (escapeCurrentActivity
+        // KeyPress removes every point of currentFMStroke,
+        // LineWorkInteractionEntity.swift:1749). Pass 5's
+        // two-stage cancel — first press removes only an open
+        // arc's own points (NibGlider's PathDrawingSession rule)
+        // — deviated from FM here and is reversed by pass 12:
+        // Q/Escape cancels the activity, and the activity is the
+        // stroke. (Cancelling an arc's own points still exists
+        // where FM's model has a sub-activity: it is what End
+        // does to an unfinished arc in FinishStroke.)
+        if (_livePoints.Count == 0 && _arcStage == ArcStage.None)
             return;
         _livePoints.Clear();
+        _arcStage = ArcStage.None;
+        _arcOwnPoints = 0;
         _liveStrokeCache = null;
         InvalidateCanvas();
         UpdateStatus();
@@ -4771,6 +5085,18 @@ public partial class DocumentPage : ContentPage
         VirtualKey.Number7 => "7",
         VirtualKey.Number8 => "8",
         VirtualKey.Number9 => "9",
+        // Keypad digits keep their own identities (pass 12): FM
+        // binds them to the brush-angle compass, NOT the palette.
+        VirtualKey.NumberPad0 => "NumPad0",
+        VirtualKey.NumberPad1 => "NumPad1",
+        VirtualKey.NumberPad2 => "NumPad2",
+        VirtualKey.NumberPad3 => "NumPad3",
+        VirtualKey.NumberPad4 => "NumPad4",
+        VirtualKey.NumberPad5 => "NumPad5",
+        VirtualKey.NumberPad6 => "NumPad6",
+        VirtualKey.NumberPad7 => "NumPad7",
+        VirtualKey.NumberPad8 => "NumPad8",
+        VirtualKey.NumberPad9 => "NumPad9",
         _ => MapVirtualKeyFallback(key),
     };
 

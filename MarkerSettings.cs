@@ -119,6 +119,26 @@ public sealed class MarkerSettings : INotifyPropertyChanged
         }
     }
 
+    // Pass 12 (FM: strokeWidthIncrement/DecrementKeyPress, keycodes
+    // 24/27 = and -): nudges bezierPathStrokeWidth by ±0.5 — a
+    // FRACTIONAL width, so it cannot go through the rounding
+    // BrushWidth setter. Same custom-slot rule as the setter: a
+    // nudged width lives in segment 0.
+    public void NudgeBrushWidth(double delta)
+    {
+        var width = Math.Clamp(_brushWidth + delta, 0.5, MaxBrushWidth);
+        if (Math.Abs(width - PaletteWidth(_paletteIndex)) > 0.001)
+        {
+            _customSlotWidth = width;
+            if (_paletteIndex != 0)
+            {
+                _paletteIndex = 0;
+                Raise(nameof(PaletteIndex));
+            }
+        }
+        Set(ref _brushWidth, width, nameof(BrushWidth));
+    }
+
     // ---- Tip height (FM: heightFactor, "Height %") ----
     // heightFactor = 0.2 by default, clamped 0.001...1.0; the panel's
     // slider is 0...100 percent. Tip height = width * factor.
